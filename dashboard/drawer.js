@@ -6,23 +6,25 @@ import { confirmDialog } from "./confirm.js";
 import { openPopover, closePopover, showPersistentToast } from "./toast.js";
 
 const PAGE_SIZE = 40;
+const FOREIGN_PAGE_SIZE = 20;
 const LONG_PRESS_MS = 450;
 const MOVE_CANCEL_PX = 10;
 const SWIPE_CLOSE_RATIO = 0.35;
 // Scheduled runs and internal workers stay out of the list. Child/subagent runs are already hidden by the server's
 // default listing (exclude_children), and branch/compression children are kept on purpose, so no client filter here.
 const HIDDEN_SOURCES = ["cron", "oneshot", "tool", "kanban"];
-// Only chats the person can reply to are listed: the sources the app resumes (app.js RESUMABLE_SOURCES), plus the home
-// thread. Everything else (Discord, desktop, CLI, ...) would open read-only, so the drawer leaves it out. The server
-// filters by these too (sources=...), and isListed() is the client-side guard.
+const HIDDEN_SOURCE_SET = new Set(HIDDEN_SOURCES);
+// Only chats the person can reply to are listed in the main list: the sources the app resumes (app.js RESUMABLE_SOURCES),
+// plus the home thread. Foreign sources (Telegram, CLI, Discord, ...) appear in the collapsible Other chats section and open read-only.
 const REPLYABLE_SOURCES = new Set(["tui"]);
 const REPLYABLE_CSV = [...REPLYABLE_SOURCES].join(",");
 const HOME_TITLE = "Hermes Mini"; // app.js THREAD_TITLE
 // The label on the home row: the install's optional external home label (<meta name="home-label">, filled from
 // the plugin's settings), else the agent's own name (app.js reads the same tags). setHomeLabel keeps the two in
 // step when the identity changes at runtime.
-let homeLabel = document.querySelector('meta[name="home-label"]')?.content
-  || document.querySelector('meta[name="agent-name"]')?.content || "Hermes";
+let homeLabel = (typeof document !== "undefined"
+  && (document.querySelector('meta[name="home-label"]')?.content
+    || document.querySelector('meta[name="agent-name"]')?.content)) || "Hermes";
 // The PWA's own family of sessions: no source badge on these.
 const NATIVE_SOURCES = new Set(["tui"]);
 const SOURCE_LABELS = {
@@ -37,6 +39,8 @@ const SOURCE_LABELS = {
   desktop: "Desktop",
   gui: "App",
 };
+const FOREIGN_SOURCES = new Set(Object.keys(SOURCE_LABELS));
+const FOREIGN_CSV = [...FOREIGN_SOURCES].join(",");
 const DAY_MS = 86400000;
 // The pin glyph on a pinned row (upright; the row menu's Pin item is the same mark, tilted).
 const PIN_PATHS = ["M8 3h8", "M9.5 3v7L7 13h10l-2.5-3V3", "M12 13v8"];
@@ -60,6 +64,21 @@ export function groupLabel(ts, now = new Date()) {
   if (ms >= sod - 30 * DAY_MS) return "Previous 30 days";
   return "Older";
 }
+
+export function relativeTime(ts, now = new Date()) {
+  const sec = Number(ts) || 0;
+  if (sec <= 0) return "";
+  const nowSec = (now instanceof Date ? now.getTime() : Number(now)) / 1000;
+  const diff = Math.max(0, Math.floor(nowSec - sec));
+  if (diff < 60) return "Just now";
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  if (diff < 86400 * 30) return `${Math.floor(diff / 86400)}d ago`;
+  if (diff < 86400 * 365) return `${Math.floor(diff / (86400 * 30))}mo ago`;
+  return `${Math.floor(diff / (86400 * 365))}y ago`;
+}
+
+export { FOREIGN_SOURCES, FOREIGN_CSV, HIDDEN_SOURCES, FOREIGN_PAGE_SIZE };
 
 const $ = (id) => document.getElementById(id);
 
@@ -85,13 +104,15 @@ function svgIcon(paths, size) {
   return svg;
 }
 
-function normalize(raw) {
+export function normalize(raw) {
   const preview = String(raw.preview || "").replace(/\s+/g, " ").trim();
+  const source = raw.source || "";
   return {
     id: raw.id || raw.session_id,
     title: String(raw.title || "").trim(),
     preview,
-    source: raw.source || "",
+    source,
+    readOnly: !REPLYABLE_SOURCES.has(source),
     messageCount: Number(raw.message_count || 0),
     last_active: Number(raw.last_active || raw.session_started || raw.started_at || 0),
     pinned: Boolean(raw.pinned),
@@ -99,6 +120,17 @@ function normalize(raw) {
     runtimeRevision: Number.isInteger(raw.runtime_revision) ? raw.runtime_revision : null,
     runtimeGeneration: Number.isInteger(raw.runtime_generation) ? raw.runtime_generation : null,
   };
+}
+
+export function isForeignListed(item, homeId = null) {
+  if (!item || !item.id || item.id === homeId) return false;
+  if (item.archived) return false;
+  if (HIDDEN_SOURCE_SET.has(item.source)) return false;
+  return FOREIGN_SOURCES.has(item.source);
+}
+
+export function sortForeignRows(rows) {
+  return [...rows].sort((a, b) => (b.last_active || 0) - (a.last_active || 0));
 }
 
 // A normalized row the drawer lists: a chat the person can reply to, or the home thread (whatever its source).
@@ -177,6 +209,12 @@ export function createDrawer(deps) {
     busy: new Set(), // chat ids with a reply in progress right now (setBusy, fed by app.js); their rows pulse
     seen: { since: 0, seen: {}, unread: new Set() }, // shared read markers + manual unread ids (plugin_api.py /seen)
     seenLoaded: false, // the first /seen reply has not landed yet: show no dots rather than guess
+    foreignRows: [], // read-only rows from other sources, newest first
+    foreignTotal: 0,
+    foreignNext: 0,
+    foreignExhausted: false,
+    foreignLoading: false,
+    foreignOpen: null, // null until first load; defaults collapsed unless the current view is a foreign chat
   };
 
   // The saved Pinned order arrives at start and on drawer refreshes; pinOrderSeq stops an older GET from overwriting
@@ -211,8 +249,11 @@ export function createDrawer(deps) {
     return true;
   }
 
+  const isForeignId = (id) => Boolean(id) && st.foreignRows.some((row) => row.id === id);
+  const isForeignItem = (item) => Boolean(item && (item.readOnly || isForeignId(item.id)));
+
   async function toggleMuted(item) {
-    if (!item || !item.id) return;
+    if (!item || !item.id || isForeignItem(item)) return;
     const shouldMute = !st.muted.has(item.id);
     if (shouldMute) st.muted.add(item.id);
     else st.muted.delete(item.id);
@@ -266,7 +307,7 @@ export function createDrawer(deps) {
   }
 
   async function setUnread(item, unread) {
-    if (!item || !item.id) return;
+    if (!item || !item.id || isForeignItem(item)) return;
     const prevManual = st.seen.unread.has(item.id);
     const prevSeen = Number(st.seen.seen[item.id]) || 0;
     const stamp = Math.floor(Math.max(item.last_active || 0, Date.now() / 1000));
@@ -301,7 +342,7 @@ export function createDrawer(deps) {
   // the shared copy for the other devices. The mark is the chat's own latest activity or now, whichever is later, so a
   // slightly different clock on the phone can never leave a just-read chat looking unread.
   function markSeen(id, at = null, { clearManual = false } = {}) {
-    if (!id) return;
+    if (!id || isForeignId(id)) return;
     const row = st.rows.find((item) => item.id === id);
     if (clearManual && st.seen.unread.has(id)) {
       void setUnread(row || { id, last_active: Number(at) || 0 }, false);
@@ -371,6 +412,12 @@ export function createDrawer(deps) {
     );
   }
 
+  function fetchForeignPage(offset) {
+    return deps.api(
+      `/api/sessions?limit=${FOREIGN_PAGE_SIZE}&offset=${offset}&order=recent&archived=exclude&sources=${FOREIGN_CSV}&exclude_sources=${HIDDEN_SOURCES.join(",")}`,
+    );
+  }
+
   // The app-chat registry, reloaded with every refresh so chats tagged on another device appear. A failed load keeps
   // the last good set (or the source-rule fallback when there never was one).
   function loadAppChats() {
@@ -382,6 +429,81 @@ export function createDrawer(deps) {
   // A chat this device just tagged: list it at once rather than after the next refresh.
   function addAppChat(id) {
     if (st.appChats && id) st.appChats.add(id);
+  }
+
+  async function refreshForeign(seq) {
+    try {
+      const page = await fetchForeignPage(0);
+      if (seq !== st.seq) return;
+      const raws = (page && page.sessions) || [];
+      const home = homeId();
+      const seen = new Set();
+      const items = [];
+      for (const item of raws.map(normalize)) {
+        if (!isForeignListed(item, home) || seen.has(item.id)) continue;
+        seen.add(item.id);
+        items.push(item);
+      }
+      st.foreignRows = sortForeignRows(items);
+      st.foreignNext = Math.min(raws.length, FOREIGN_PAGE_SIZE);
+      const total = page && page.total !== undefined && page.total !== null ? Number(page.total) : null;
+      st.foreignTotal = total !== null && Number.isFinite(total) ? total : (raws.length >= FOREIGN_PAGE_SIZE ? Infinity : raws.length);
+      st.foreignExhausted = raws.length < FOREIGN_PAGE_SIZE;
+      if (st.foreignOpen === null) {
+        const current = viewedId();
+        st.foreignOpen = Boolean(current && st.foreignRows.some((row) => row.id === current));
+      }
+    } catch {
+      if (seq !== st.seq) return;
+      st.foreignRows = [];
+      st.foreignNext = 0;
+      st.foreignTotal = 0;
+      st.foreignExhausted = true;
+    } finally {
+      if (seq === st.seq) {
+        st.foreignLoading = false;
+        if (st.open) render({ keepScroll: true });
+      }
+    }
+  }
+
+  async function loadMoreForeign() {
+    if (st.foreignLoading || st.foreignExhausted || st.foreignNext >= st.foreignTotal) return;
+    const seq = st.seq;
+    st.foreignLoading = true;
+    render({ keepScroll: true });
+    try {
+      const home = homeId();
+      const seen = new Set(st.foreignRows.map((row) => row.id));
+      let added = 0;
+      while (seq === st.seq && added < FOREIGN_PAGE_SIZE && !st.foreignExhausted && st.foreignNext < st.foreignTotal) {
+        const page = await fetchForeignPage(st.foreignNext);
+        if (seq !== st.seq) return;
+        const raws = (page && page.sessions) || [];
+        if (!raws.length) {
+          st.foreignExhausted = true;
+          break;
+        }
+        st.foreignNext += Math.min(raws.length, FOREIGN_PAGE_SIZE);
+        const total = page && page.total !== undefined && page.total !== null ? Number(page.total) : null;
+        if (total !== null && Number.isFinite(total)) st.foreignTotal = total;
+        if (raws.length < FOREIGN_PAGE_SIZE) st.foreignExhausted = true;
+        for (const item of raws.map(normalize)) {
+          if (!isForeignListed(item, home) || seen.has(item.id)) continue;
+          seen.add(item.id);
+          st.foreignRows.push(item);
+          added += 1;
+        }
+      }
+      st.foreignRows = sortForeignRows(st.foreignRows);
+    } catch {
+      /* keep already loaded foreign rows on failed Show more */
+    } finally {
+      if (seq === st.seq) {
+        st.foreignLoading = false;
+        if (st.open) render({ keepScroll: true });
+      }
+    }
   }
 
   async function refresh() {
@@ -397,6 +519,8 @@ export function createDrawer(deps) {
       st.seenLoaded = true;
       if (st.open && st.rows.length) render({ keepScroll: true });
     }).catch(() => {});
+    // Foreign chats load independently so a failure or empty result hides only Other chats without breaking the main list.
+    void refreshForeign(seq);
     try {
       const [page] = await Promise.all([fetchPage(0), loadAppChats(), loadPinOrder()]);
       if (seq !== st.seq) return;
@@ -477,7 +601,6 @@ export function createDrawer(deps) {
     renderBrowse(now);
     list.scrollTop = keep;
     syncScrollbar();
-    if (st.rows.length) list.append(sentinel);
     if (focusKey) {
       const node = focusKey.startsWith("row:")
         ? list.querySelector(`[data-id="${CSS.escape(focusKey.slice(4))}"]`)
@@ -514,6 +637,7 @@ export function createDrawer(deps) {
     if (searchBtn) list.append(searchBtn);
     if (!homeItem && !rest.length) {
       list.append(el("p", "drawer-empty", st.error ? "Could not load chats." : "No chats yet. Start one with New chat."));
+      renderForeign(now);
       return;
     }
     // Pinned chats sit in their own group under the home row, in the manual order, kept out of the date groups.
@@ -562,6 +686,8 @@ export function createDrawer(deps) {
       section.append(rowEl(item));
     }
     if (st.loading && st.rows.length) list.append(el("div", "list-more", "Loading…"));
+    if (st.rows.length) list.append(sentinel);
+    renderForeign(now);
   }
 
   function rowEl(item) {
@@ -662,6 +788,76 @@ export function createDrawer(deps) {
     dots.addEventListener("pointerdown", (event) => event.stopPropagation());
     wrap.append(dots);
     return wrap;
+  }
+
+  function renderForeign(now) {
+    if (!st.foreignRows.length) return;
+    const expanded = Boolean(st.foreignOpen);
+    const section = el("section", "group other-chats");
+    section.setAttribute("aria-label", "Other chats");
+    const head = el("h3", "group-head other-chats-head");
+    const toggle = el("button", "other-chats-toggle");
+    toggle.type = "button";
+    toggle.id = "otherChatsToggle";
+    toggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+    toggle.setAttribute("aria-controls", "otherChatsList");
+    toggle.append(el("span", "", "Other chats"));
+    const chevron = svgIcon(["M9 6l6 6-6 6"], 14);
+    chevron.classList.add("other-chats-chevron");
+    toggle.append(chevron);
+    toggle.addEventListener("click", () => {
+      st.foreignOpen = !Boolean(st.foreignOpen);
+      render({ keepScroll: true });
+    });
+    head.append(toggle);
+    section.append(head);
+    if (expanded) {
+      const body = el("div", "other-chats-list");
+      body.id = "otherChatsList";
+      for (const item of st.foreignRows) body.append(foreignRowEl(item, now));
+      if (!st.foreignExhausted && st.foreignNext < st.foreignTotal) {
+        const more = el("button", "other-chats-more", st.foreignLoading ? "Loading…" : "Show more");
+        more.type = "button";
+        more.id = "otherChatsMore";
+        more.disabled = st.foreignLoading;
+        more.addEventListener("click", () => void loadMoreForeign());
+        body.append(more);
+      }
+      section.append(body);
+    }
+    list.append(section);
+  }
+
+  function foreignRowEl(item, now) {
+    const current = item.id === viewedId();
+    const row = el("button", "chat-row foreign-row");
+    row.type = "button";
+    row.dataset.id = item.id;
+    row.dataset.readOnly = "true";
+    if (current) {
+      row.classList.add("current");
+      row.setAttribute("aria-current", "true");
+    }
+    const main = el("div", "chat-main");
+    const titleLine = el("div", "chat-title-line");
+    const title = item.title || item.preview || "Untitled";
+    titleLine.append(el("span", "chat-title", title));
+    main.append(titleLine);
+    const meta = el("div", "chat-meta");
+    const badge = sourceLabel(item.source);
+    if (badge) meta.append(el("span", "chat-badge", badge));
+    const age = relativeTime(item.last_active, now);
+    if (age) meta.append(el("span", "chat-time", age));
+    row.append(main, meta);
+    row.setAttribute("aria-label", `${title}${badge ? `, from ${badge}` : ""}${age ? `, ${age}` : ""}, read-only`);
+    row.addEventListener("click", () => {
+      if (st.suppressClick) {
+        st.suppressClick = false;
+        return;
+      }
+      select(item);
+    });
+    return row;
   }
 
   // Drags one pinned row by its grip. The row follows the pointer and the DOM order changes as it crosses a neighbour's
@@ -779,7 +975,7 @@ export function createDrawer(deps) {
 
   function select(item) {
     closeDrawer();
-    if (item.id !== viewedId()) deps.onSelect(item.id);
+    if (item.id !== viewedId()) deps.onSelect(item.id, item);
   }
 
   // Resets the main chat after confirmation. The row's button and its work stay guarded from the first click, so a
@@ -817,6 +1013,7 @@ export function createDrawer(deps) {
   // The server call is deps.rename, the same one the rename always made.
 
   function startRename(item) {
+    if (isForeignItem(item)) return;
     if (st.rename) return;
     if (st.renameBack) {
       st.renameBack.then(() => startRename(item)); // the previous close's history.back() has not landed yet
@@ -923,6 +1120,7 @@ export function createDrawer(deps) {
   // Permanently deletes a chat after confirmation. Only the row is removed from the list (no page reload). A refusal
   // from the server leaves the row in place and says why in the note above the list.
   async function remove(item) {
+    if (isForeignItem(item)) return;
     const proceed = await confirmDialog({
       title: "Delete chat?",
       message: "This can't be undone.",
@@ -947,6 +1145,7 @@ export function createDrawer(deps) {
   // Pins or unpins a chat (the server call is deps.pin). The list updates in place, with no fetch: the row moves into or
   // out of the Pinned group. A refusal leaves the chat where it was and says why in the note above the list.
   async function setPinned(item, pinned) {
+    if (isForeignItem(item)) return;
     try {
       await deps.pin(item, pinned);
     } catch (error) {
@@ -977,6 +1176,7 @@ export function createDrawer(deps) {
   // the menu first, then acts. The home chat's menu replaces Pin/Rename/Delete with Reset (Mark unread/read stays, and Mute shows when notifications are enabled).
 
   function openMenu(item, row, dots = null) {
+    if (isForeignItem(item)) return;
     if (st.menu) return;
     if (st.menuBack) {
       st.menuBack.then(() => openMenu(item, row, dots)); // the previous close's history.back() has not landed yet
@@ -1412,5 +1612,5 @@ export function createDrawer(deps) {
   }
 
   return { open: openDrawer, close: closeDrawer, refresh, dockedChanged, markSeen, setBusy, addAppChat,
-           setHomeLabel, isOpen: () => st.open };
+           setHomeLabel, isOpen: () => st.open, isForeign: isForeignId };
 }

@@ -10,7 +10,7 @@
 import { displayText, failureText, turnFailureText } from "./message-policy.js";
 import { localImagePath, mediaTags } from "./media-path.js";
 import { render as renderMarkdown, enhance, copyText, makeCopyButton, COPY_ICON } from "./md.js";
-import { createDrawer, sourceLabel } from "./drawer.js";
+import { createDrawer, sourceLabel, HIDDEN_SOURCES } from "./drawer.js";
 import { confirmDialog } from "./confirm.js";
 import { createTodo } from "./todo.js";
 import { createSchedules, mentionText } from "./schedules.js";
@@ -46,6 +46,7 @@ const NEW_VIEW = "new"; // VIEW_KEY value for a New chat that was never sent (it
 // Sources the PWA may resume and continue. Resuming writes to the session (it retires queued rows and can start an
 // auto-continue turn), so every other source (Discord, Desktop, cron, ...) is only ever read, over REST.
 const RESUMABLE_SOURCES = new Set(["tui"]);
+const HIDDEN_SOURCE_SET = new Set(HIDDEN_SOURCES);
 const RPC_TIMEOUT_MS = 120000;
 const CONNECT_TIMEOUT_MS = 15000;
 const PING_INTERVAL_MS = 25000;
@@ -1207,7 +1208,7 @@ let draftEpoch = 0;
 function openDraft(opts = {}) {
   draftEpoch += 1;
   // The chat being left was on screen until now, so everything in it so far was seen.
-  if (state.viewedId && !state.viewedUnsent) drawerApi.markSeen(state.viewedId);
+  if (state.viewedId && !state.viewedUnsent && !state.readOnly) drawerApi.markSeen(state.viewedId);
   state.viewedId = null;
   state.viewedUnsent = true;
   state.storedId = null;
@@ -1374,7 +1375,10 @@ async function attachHome(fresh) {
 async function attachSession(id) {
   const meta = await api(`/api/sessions/${encodeURIComponent(id)}`);
   if (!meta || meta.archived) throw new MissingSession("This chat is archived.");
-  if (!RESUMABLE_SOURCES.has(meta.source)) throw new MissingSession(`This chat does not open in ${AGENT}.`);
+  if (!RESUMABLE_SOURCES.has(meta.source)) {
+    if (HIDDEN_SOURCE_SET.has(meta.source)) throw new MissingSession(`This chat does not open in ${AGENT}.`);
+    return attachReadOnly(id, meta);
+  }
   state.viewedTitle = meta.title || meta.preview || "";
   const resumed = await rpc("session.resume", { session_id: id });
   state.storedId = id;
@@ -1387,6 +1391,25 @@ async function attachSession(id) {
   finishAttach(resumed.open_requests || [], Boolean(resumed.running), resumed.pending_connection || null,
     resumed.inflight || null);
   if (!pendingTarget) restoreScroll(id); // a deep link places its own message instead
+}
+
+// Opens a chat from another source (Telegram, CLI, Discord, ...) strictly read-only over REST without
+// resuming a live runtime or writing to the session.
+async function attachReadOnly(id, meta) {
+  state.viewedTitle = meta.title || meta.preview || "";
+  state.storedId = id;
+  state.liveSid = null;
+  state.ready = false;
+  state.streaming = false;
+  state.stream = null;
+  state.composerLocked = false;
+  for (const cardId of [...state.cards.keys()]) removeCard(cardId);
+  if (state.editing) endEdit();
+  setReadOnly(true, meta.source || "");
+  updateCaption();
+  updateComposer();
+  await loadHistory(Number(meta.message_count) || 0);
+  if (!pendingTarget) restoreScroll(id);
 }
 
 // A turn still running when the chat (re)attaches: draw the reply streamed so far, which the saved chat does not have
@@ -1512,9 +1535,9 @@ function restoreScroll(id) {
 
 // Switches the chat on screen (drawer selection, Delete of the open chat). Chats get a live runtime like the home
 // thread.
-async function switchSession(id) {
+async function switchSession(id, item = null) {
   if (!id || id === state.viewedId || state.switching || state.sending || state.resettingMain) return;
-  if (!state.wsReady) {
+  if (!state.wsReady && !(item && item.readOnly && state.homeId)) {
     sysLine("Not connected yet. Try again in a moment.");
     return;
   }
@@ -1522,13 +1545,15 @@ async function switchSession(id) {
   rememberScroll();
   const leaving = state.viewedId;
   const leavingUnsent = state.viewedUnsent;
+  const leavingReadOnly = state.readOnly;
+  const targetReadOnly = Boolean((item && item.readOnly) || drawerApi.isForeign?.(id));
   state.viewedUnsent = false;
   state.viewedId = id;
   persistView();
-  drawerApi.markSeen(id, null, { clearManual: true }); // opening a chat is what clears its unread dot
+  if (!targetReadOnly) drawerApi.markSeen(id, null, { clearManual: true }); // opening a chat is what clears its unread dot
   // The chat being left was on screen until now, so everything in it so far was seen: a job result or background
   // follow-up that landed while it was open must not come back as a dot (ghost-dot fix, 7 Nov 2026).
-  if (leaving && !leavingUnsent) drawerApi.markSeen(leaving);
+  if (leaving && !leavingUnsent && !leavingReadOnly && !drawerApi.isForeign?.(leaving)) drawerApi.markSeen(leaving);
   state.viewedTitle = "";
   state.ready = false;
   state.streaming = false;
@@ -1847,10 +1872,10 @@ async function loadHistory(messageCount = null) {
   if (!pendingTarget) scrollToBottom(true);
   // The chat on screen counts as read once its history is in, but only when it is actually on screen: a reconnect in
   // the background must not read it; coming back to the app marks it.
-  if (pageVisible()) drawerApi.markSeen(state.viewedId);
+  if (pageVisible() && !state.readOnly) drawerApi.markSeen(state.viewedId);
   if (!pendingTarget) void fillOlder(); // a page that is mostly tool rows may not fill the screen: keep loading until it scrolls
   // The rows are in, so their Mark unread / Mark read labels can be read from the Inbox tracker (its own route).
-  void refreshInboxMarks();
+  if (!state.readOnly) void refreshInboxMarks();
   void bookmarks.refreshIds().then(refreshBookmarkMarks);
 }
 
@@ -2379,7 +2404,7 @@ function addJobBubble(text, meta = {}) {
 // finishes; skipped mid-reply, in a draft, and while another chat is being opened.
 let jobSyncBusy = false;
 async function syncJobDeliveries() {
-  if (jobSyncBusy || state.streaming || state.switching || !state.storedId) return;
+  if (jobSyncBusy || state.streaming || state.switching || state.readOnly || !state.storedId) return;
   jobSyncBusy = true;
   const storedId = state.storedId;
   const viewedId = state.viewedId;
@@ -4670,7 +4695,7 @@ function finishTurn() {
   updateComposer();
   // A reply that finished on screen is read. One that finished while the app was in the background is not: the page
   // keeps running for a while after it is left, and nobody saw the reply. Coming back to the app marks it.
-  if (!state.viewedUnsent && pageVisible()) drawerApi.markSeen(state.viewedId);
+  if (!state.viewedUnsent && !state.readOnly && pageVisible()) drawerApi.markSeen(state.viewedId);
   refreshDockedDrawer(); // a finished reply may have set the chat's title
 }
 
@@ -5175,7 +5200,7 @@ function updateComposer() {
   const stopMode = busy && (!els.input.value.trim() || draftSkills().length > 0) && !dictating;
   // A main-chat reset replaces the live runtime: lock the composer until the reset either attaches the new main or
   // fails. A failed reset after the delete leaves composerLocked set, so a null runtime can never be sent to.
-  const locked = state.resettingMain || state.composerLocked;
+  const locked = state.resettingMain || state.composerLocked || state.readOnly;
   els.send.classList.toggle("stop", stopMode);
   els.send.setAttribute("aria-label", stopMode ? "Stop" : busy ? "Send (steers the current task)" : "Send");
   // The icons are <svg>: SVGElement has no .hidden property (assigning it only made a JS expando), so the attribute is
@@ -6348,7 +6373,7 @@ document.addEventListener("drop", (event) => {
 // ---------- composer: send / stop ----------
 
 async function send() {
-  if (state.resettingMain || state.composerLocked) return; // the runtime is being replaced; never send to the old one
+  if (state.resettingMain || state.composerLocked || state.readOnly) return; // the runtime is being replaced or chat is read-only
   if (state.streaming) return els.input.value.trim() && !draftSkills().length ? steer() : stop();
   if (state.sending) return;
   if (state.editing) return submitEdit();
@@ -6786,7 +6811,7 @@ async function startDictation() {
     showPersistentToast("This browser doesn’t support dictation.");
     return;
   }
-  if (state.dictating || state.transcribing || state.resettingMain || state.composerLocked) return;
+  if (state.dictating || state.transcribing || state.resettingMain || state.composerLocked || state.readOnly) return;
   if (cardDictation) return; // a question card's mic is recording or transcribing
   const sid = state.liveSid;
   const reportError = (message) => {
@@ -7551,7 +7576,7 @@ function flushInboxReads() {
 }
 
 function markInboxRead(rowId, { immediate = false } = {}) {
-  if (!Number.isInteger(rowId) || inboxSeenRows.has(rowId)) return;
+  if (state.readOnly || !Number.isInteger(rowId) || inboxSeenRows.has(rowId)) return;
   inboxSeenRows.add(rowId);
   inboxReadIds.add(rowId);
   if (immediate) {
@@ -7578,6 +7603,7 @@ function markInboxNewest() {
 
 const inboxRowObserver = typeof IntersectionObserver === "function"
   ? new IntersectionObserver((entries) => {
+    if (state.readOnly) return;
     for (const entry of entries) {
       const row = entry.target;
       const id = row.hermesMiniMsg && row.hermesMiniMsg.rowId;
@@ -7600,6 +7626,7 @@ const inboxRowObserver = typeof IntersectionObserver === "function"
   : null;
 
 function watchInboxRow(row) {
+  if (state.readOnly) return;
   if (inboxRowObserver) inboxRowObserver.observe(row);
 }
 
@@ -7609,6 +7636,7 @@ function watchInboxRow(row) {
 // already held, or Mark read on one already read). A failed read leaves every flag as it was and says nothing.
 const INBOX_STATE_CHUNK = 200;
 async function refreshInboxMarks() {
+  if (state.readOnly) return;
   const rows = chatRows().filter((row) => {
     const meta = row.hermesMiniMsg;
     return meta && meta.role === "assistant" && Number.isInteger(meta.rowId) && meta.rowId > 0;
@@ -7824,7 +7852,7 @@ const drawerApi = createDrawer({
   isDocked: drawerDocked,
   homeId: () => state.homeId,
   viewedId: () => state.viewedId,
-  onSelect: (id) => switchSession(id),
+  onSelect: (id, item) => switchSession(id, item),
   onNewChat: () => newChat(),
   rename: (item, title) => renameSession(item, title),
   delete: (item) => deleteSession(item),
@@ -8284,11 +8312,11 @@ applyDockedLayout();
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") {
     // Leaving the app: what was on screen up to now was seen, wherever it came from (ghost-dot fix, 7 Nov 2026).
-    if (state.viewedId && !state.viewedUnsent) drawerApi.markSeen(state.viewedId);
+    if (state.viewedId && !state.viewedUnsent && !state.readOnly) drawerApi.markSeen(state.viewedId);
     return;
   }
   // Back on the page: the chat on screen is read, and the list picks up activity that arrived meanwhile.
-  if (state.viewedId && !state.viewedUnsent) drawerApi.markSeen(state.viewedId);
+  if (state.viewedId && !state.viewedUnsent && !state.readOnly) drawerApi.markSeen(state.viewedId);
   activity.onVisibilityChange();
   refreshDrawerActivity();
   void todo.refresh(); // to-dos may have changed on another device while the app was away
