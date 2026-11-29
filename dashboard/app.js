@@ -6192,7 +6192,13 @@ function addPill({ kind, title, tag, id }) {
   const input = els.input;
   const before = input.selectionStart > 0 ? input.value.charAt(input.selectionStart - 1) : "";
   const after = input.value.charAt(input.selectionEnd);
-  insertIntoComposer(`${before && !/\s/.test(before) ? " " : ""}${token}${!after || !/\s/.test(after) ? " " : ""}`);
+  const stepPastSpace = after === " ";
+  const needTrailSpace = !stepPastSpace;
+  insertIntoComposer(`${before && !/\s/.test(before) ? " " : ""}${token}${needTrailSpace ? " " : ""}`);
+  if (stepPastSpace) {
+    const pos = input.selectionEnd + 1;
+    input.setSelectionRange(pos, pos);
+  }
   syncMentions();
 }
 
