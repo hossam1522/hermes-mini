@@ -584,11 +584,12 @@ const JOB_PREFIX = /^\[Scheduled job result\]\s*/; // bridge.py PREFIX
 // it inline as a pill with the schedule's name (appendWithSchedules).
 const SCHEDULE_REF = /\[Schedule: ([^\]\n]+?) · job ([\w-]+)\]/g;
 
-// Text with any schedule tags drawn as inline pills.
-function appendWithSchedules(parent, text) {
+// Text with any schedule tags drawn as inline pills (and optional plain-text handler for inline skill pills).
+function appendWithSchedules(parent, text, appendPlain = null) {
+  const emitPlain = appendPlain || ((chunk) => parent.append(document.createTextNode(chunk)));
   let last = 0;
   for (const m of text.matchAll(SCHEDULE_REF)) {
-    if (m.index > last) parent.append(document.createTextNode(text.slice(last, m.index)));
+    if (m.index > last) emitPlain(text.slice(last, m.index));
     const pill = el("span", "sched-pill");
     pill.insertAdjacentHTML("beforeend", CLOCK_ICON);
     pill.append(el("span", "", m[1]));
@@ -596,7 +597,7 @@ function appendWithSchedules(parent, text) {
     parent.append(pill);
     last = m.index + m[0].length;
   }
-  if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
+  if (last < text.length) emitPlain(text.slice(last));
 }
 const CLOCK_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>';
 // A skill a message was sent with (slash.js describeSkillInvocation): the same inline pill, with a bolt.
@@ -2216,14 +2217,46 @@ function addUserBubble(text, attachments, animateIn = false, meta = {}) {
     const bubble = el("div", "bubble");
     const body = el("span", "bubble-text");
     if (meta.skill) {
-      // The skills as pills, then the words (which may still hold schedule pills).
-      meta.skill.names.forEach((name, i) => {
+      // Skills whose names appear mid-sentence render inline at that exact spot (never inside schedule tags
+      // or partial words); any remaining skills sit at the front as leading pills.
+      const names = Array.isArray(meta.skill.names) ? meta.skill.names.filter(Boolean) : [];
+      const inlined = new Set();
+      const tailFrag = document.createDocumentFragment();
+      if (meta.skill.text) {
+        const canonical = new Map(names.map((n) => [n.toLowerCase(), n]));
+        const escaped = [...names]
+          .sort((a, b) => b.length - a.length)
+          .map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+        const skillRe = escaped.length
+          ? new RegExp(`(^|[^A-Za-z0-9_/-])\/?(${escaped.join("|")})(?=$|[^A-Za-z0-9_/-])`, "gi")
+          : null;
+        appendWithSchedules(tailFrag, meta.skill.text, (chunk) => {
+          if (!skillRe) {
+            tailFrag.append(document.createTextNode(chunk));
+            return;
+          }
+          let pos = 0;
+          skillRe.lastIndex = 0;
+          for (const m of chunk.matchAll(skillRe)) {
+            const lead = m[1] || "";
+            const hitStart = m.index + lead.length;
+            if (hitStart > pos) tailFrag.append(document.createTextNode(chunk.slice(pos, hitStart)));
+            const matched = canonical.get(m[2].toLowerCase()) || m[2];
+            inlined.add(matched.toLowerCase());
+            tailFrag.append(skillPill(matched));
+            pos = m.index + m[0].length;
+          }
+          if (pos < chunk.length) tailFrag.append(document.createTextNode(chunk.slice(pos)));
+        });
+      }
+      const leading = names.filter((n) => !inlined.has(n.toLowerCase()));
+      leading.forEach((name, i) => {
         if (i) body.append(" ");
         body.append(skillPill(name));
       });
       if (meta.skill.text) {
-        body.append(" ");
-        appendWithSchedules(body, meta.skill.text);
+        if (leading.length) body.append(" ");
+        body.append(tailFrag);
       }
     } else {
       appendWithSchedules(body, text);

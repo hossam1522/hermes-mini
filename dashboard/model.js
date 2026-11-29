@@ -112,9 +112,10 @@ export function createModelPicker({ rpc, api, getSid, isDraft, isBusy, confirmDi
     const { model, provider } = selectedModel();
     const effort = previewEffort || (isDraft() && draftEffort ? draftEffort : info.reasoning);
     if (parts) {
-      parts.current.textContent = [providerLabel(provider), shortModel(model), effortLabel(effort), info.fast ? "Fast" : ""]
+      parts.current.textContent = [providerLabel(provider), shortModel(model), info.fast ? "Fast" : ""]
         .filter(Boolean)
         .join(" · ");
+      if (parts.effortValue) parts.effortValue.textContent = effortLabel(effort) || "";
     }
     if (!chip) return;
     chip.hidden = !settled && !model;
@@ -504,6 +505,7 @@ export function createModelPicker({ rpc, api, getSid, isDraft, isBusy, confirmDi
     // sends it.
     const effortRow = node("div", "model-row model-effort");
     effortRow.append(node("span", "model-row-label", "Reasoning"));
+    const effortValue = node("span", "model-effort-value");
     // A level meter instead of a range input: five bars rising in height (low..max); none filled is Off. Tap a bar or
     // drag across them; the title line previews the level while the finger is down and it is sent on release. The zone
     // left of the first bar's left edge (not its middle) is Off, and tapping the only lit bar turns it off too.
@@ -570,7 +572,7 @@ export function createModelPicker({ rpc, api, getSid, isDraft, isBusy, confirmDi
       showLevel(index);
       void setEffort(EFFORTS[index][0]);
     });
-    effortRow.append(effort);
+    effortRow.append(effortValue, effort);
     const fastRow = node("label", "model-row model-fast-row");
     fastRow.append(node("span", "model-row-label", "Fast mode"));
     const fast = node("input", "model-switch");
@@ -589,7 +591,7 @@ export function createModelPicker({ rpc, api, getSid, isDraft, isBusy, confirmDi
     sheet.addEventListener("keydown", (event) => {
       if (event.key === "Escape") close();
     });
-    parts = { scrim, back, title, current, refresh, search, list, effort, effortRow, controls, fast, fastRow, pick, addPane };
+    parts = { scrim, back, title, current, refresh, search, list, effort, effortValue, effortRow, controls, fast, fastRow, pick, addPane };
   }
 
   function showPane(which) {
@@ -612,6 +614,7 @@ export function createModelPicker({ rpc, api, getSid, isDraft, isBusy, confirmDi
     parts.effort.dataset.level = String(index);
     parts.effort.setAttribute("aria-valuenow", String(index));
     parts.effort.setAttribute("aria-valuetext", effort ? EFFORTS[index][1] : "Default");
+    if (parts.effortValue) parts.effortValue.textContent = effortLabel(effort) || "";
     const caps = currentCaps();
     parts.effortRow.hidden = caps ? caps.reasoning === false : false;
     // Fast mode is a live-session setting and only some models have it (capabilities.fast).

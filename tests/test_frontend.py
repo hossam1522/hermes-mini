@@ -327,7 +327,8 @@ class ModelPickerTest(unittest.TestCase):
         self.assertIn('rpc("config.get", { key: "reasoning" }', self.model)
         self.assertIn('key: "reasoning", value: word, scope: "global"', self.model)
         self.assertIn('key: "reasoning", value: effort, scope: "global"', self.model)
-        self.assertIn("[providerLabel(provider), shortModel(model), effortLabel(effort)", self.model)
+        self.assertIn("[providerLabel(provider), shortModel(model), info.fast ? \"Fast\" : \"\"]", self.model)
+        self.assertIn("parts.effortValue.textContent = effortLabel(effort)", self.model)
 
 
 class InboxTapReadTest(unittest.TestCase):
