@@ -144,7 +144,7 @@ const t1 = act.ensureActiveTree({ insertBefore: trailingRow1, afterEl: ackRow, t
 assert.equal(logEl.children.indexOf(ackRow), 0);
 assert.equal(logEl.children.indexOf(t1.el), 1);
 assert.equal(logEl.children.indexOf(trailingRow1), 2);
-assert.equal(t1.collapsed, false);
+assert.equal(t1.collapsed, true);
 
 // Preset labels must NEVER overwrite existing placeholder or accepted AI steps
 act.onToolStart('web_search', { q: 'bitwarden' }, 'Searching the web…');
@@ -167,16 +167,27 @@ assert.equal(t1.headTextEl.textContent, 'Comparing self-hosted apps');
 assert.equal(t1.stepsEl.children.length, 1);
 assert.equal(t1.stepsEl.children[0].children[0].classList.contains('is-active'), true);
 
-// Collapse while STILL running -> header shows active step + shimmer, body hidden
-t1.headBtn.click();
+// Starts collapsed while running -> body stays visible showing up to the last 6 steps; click expands full
 assert.equal(t1.collapsed, true);
-assert.equal(t1.headTextEl.textContent, 'Checking Bitwarden features and Docker footprint');
-assert.equal(t1.headTextEl.classList.contains('narration'), true);
-assert.equal(t1.bodyEl.hidden, true);
+assert.equal(t1.bodyEl.hidden, false);
 assert.equal(t1.typingEl.hidden, false);
 t1.headBtn.click();
 assert.equal(t1.collapsed, false);
 assert.equal(t1.bodyEl.hidden, false);
+t1.headBtn.click();
+assert.equal(t1.collapsed, true);
+assert.equal(t1.bodyEl.hidden, false);
+// Verify >6 steps in running+collapsed mode renders only the last 6 lines, and expanding shows all
+const origSteps = [...t1.steps];
+t1.steps = ['S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7', 'S8'];
+t1.headBtn.click(); // expand
+assert.equal(t1.stepsEl.children.length, 8);
+t1.headBtn.click(); // collapse back to 3-line live preview
+assert.equal(t1.stepsEl.children.length, 3);
+assert.equal(t1.stepsEl.children[0].children[0].textContent, 'S6');
+assert.equal(t1.stepsEl.children[2].children[0].textContent, 'S8');
+t1.steps = origSteps;
+t1.headBtn.click(); // expand so state is clean before finalize
 
 // Tool switch after AI step still never overwrites AI step
 act.onToolStart('web_fetch', { url: 'https://vaultwarden' }, 'Reading a webpage…');
@@ -1451,6 +1462,14 @@ class ActivityRouteTest(DisposableHome):
         conn.execute("INSERT INTO messages (id, session_id, role, content, timestamp) VALUES (16, 'chat-steered', 'user', '[System: note]', 1009.0)")
         conn.execute("INSERT INTO messages (id, session_id, role, content, timestamp) VALUES (17, 'chat-steered', 'assistant', 'Everything looks healthy.', 1020.0)")
 
+        # 1b. Mid-turn interim assistant row with tool_calls must NOT close a running tree
+        conn.execute("INSERT INTO sessions VALUES ('chat-interim-mid', 'Interim Mid', 0)")
+        conn.execute("INSERT INTO messages (id, session_id, role, content, timestamp) VALUES (40, 'chat-interim-mid', 'user', 'Send photos', 4000.0)")
+        conn.execute("INSERT INTO messages (id, session_id, role, content, tool_calls, timestamp) VALUES (41, 'chat-interim-mid', 'assistant', 'Pulling photos now.', '[{\"id\":\"c1\"}]', 4001.0)")
+        conn.execute("INSERT INTO messages (id, session_id, role, content, tool_call_id, timestamp) VALUES (42, 'chat-interim-mid', 'tool', 'ok', 'c1', 4002.0)")
+        conn.execute("INSERT INTO messages (id, session_id, role, content, tool_calls, timestamp) VALUES (43, 'chat-interim-mid', 'assistant', 'Checking each picture matches its caption.', '[{\"id\":\"c2\"}]', 4005.0)")
+        conn.execute("INSERT INTO messages (id, session_id, role, content, tool_call_id, timestamp) VALUES (44, 'chat-interim-mid', 'tool', 'ok', 'c2', 4006.0)")
+
         # 2. Active run with steer & job delivery stays running when no final reply yet
         conn.execute("INSERT INTO messages (id, session_id, role, content, timestamp) VALUES (20, 'chat-still-steered', 'user', 'Long task', 2000.0)")
         conn.execute("INSERT INTO messages (id, session_id, role, content, timestamp) VALUES (21, 'chat-still-steered', 'assistant', 'On it now.', 2001.0)")
@@ -1483,6 +1502,13 @@ class ActivityRouteTest(DisposableHome):
 
         got_still = self.client.get("/api/plugins/hermes-mini/activity/chat-still-steered").json()["trees"][0]
         self.assertEqual(got_still["status"], "running")
+
+        self.client.put("/api/plugins/hermes-mini/activity/chat-interim-mid/t-4", json={
+            "title": "Gathering photos", "steps": ["Pulling photos"], "status": "running", "started_at": 4001.5,
+            "anchor_after_match": "pulling photos now.",
+        })
+        got_interim = self.client.get("/api/plugins/hermes-mini/activity/chat-interim-mid").json()["trees"][0]
+        self.assertEqual(got_interim["status"], "running")
 
         got_failed = self.client.get("/api/plugins/hermes-mini/activity/chat-failed").json()["trees"][0]
         self.assertEqual(got_failed["status"], "done")

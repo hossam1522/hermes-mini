@@ -450,6 +450,8 @@ function setEmptyState(show, opts = {}) {
 }
 
 function clearLog({ keepDictation = false } = {}) {
+  cancelActiveReveal();
+  state.expectSteerAck = false;
   if (!keepDictation) cancelDictation(true);
   endEdit(); // a view reset ends an edit; the composer gets its draft back
   cancelJumpScroll(); // a jump never follows the view to another chat or a rebuilt history
@@ -707,7 +709,10 @@ function expandMerged(messages) {
 
 function chatEntries(messages, { notices = false } = {}) {
   const entries = [];
-  for (const message of expandMerged(messages)) {
+  const expanded = expandMerged(messages);
+  let seenAssistantInTurn = false;
+  for (let idx = 0; idx < expanded.length; idx += 1) {
+    const message = expanded[idx];
     if (message.role === "tool") {
       const clarify = clarifyHistoryItems(message);
       if (clarify) entries.push({ message, text: "", images: [], files: [], kind: "clarify", clarify });
@@ -760,6 +765,21 @@ function chatEntries(messages, { notices = false } = {}) {
     }
     if (!text && !images.length && !files.length) continue; // empty assistant tool-call stubs and similar
     if (message.role === "assistant" && isSilenceMarker(text)) continue;
+    if (message.role === "user") {
+      seenAssistantInTurn = false;
+    } else if (message.role === "assistant") {
+      const nextMsg = expanded[idx + 1];
+      const hasTools = Boolean(
+        message.finish_reason === "tool_calls"
+        || (Array.isArray(message.tool_calls) && message.tool_calls.length > 0)
+        || (typeof message.tool_calls === "string" && message.tool_calls && message.tool_calls !== "[]")
+        || (nextMsg && nextMsg.role === "tool")
+      );
+      if (seenAssistantInTurn && hasTools && !images.length && !files.length) {
+        continue; // succeeding interim tool-step commentary belongs inside the turn's activity tree
+      }
+      seenAssistantInTurn = true;
+    }
     // Hermes concatenates multiple mid-turn steers during one tool batch with newlines into a single steer row;
     // split them back into individual user bubbles so history matches how they were sent live.
     if (message.role === "user" && (kind === "steer" || STEER_WRAP.test(raw)) && text.includes("\n")) {
@@ -4224,9 +4244,9 @@ function ensureTurn() {
     const status = el("div", "turn-status");
     const typing = el("span", "typing");
     typing.append(el("i"), el("i"), el("i"));
-    const narration = el("span", "narration");
+    const narration = el("span", "narration reveal-word", "Thinking…");
     narration.setAttribute("aria-live", "polite");
-    narration.hidden = true;
+    narration.hidden = false;
     status.append(typing, narration);
     bubble.append(content, status);
     row.append(bubble);
@@ -4239,12 +4259,72 @@ function ensureTurn() {
   return state.turn;
 }
 
+function applyLiveWordFade(turn) {
+  if (!turn || !turn.content) return;
+  if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const FADE_MS = 220;
+  const STAGGER_MS = 18;
+  const SKIP_TAGS = new Set(["PRE", "CODE", "BUTTON", "SVG", "SCRIPT", "STYLE"]);
+  if (!Array.isArray(turn.wordBornAt)) turn.wordBornAt = [];
+  const born = turn.wordBornAt;
+  const now = performance.now();
+  let wordIdx = 0;
+  let newInBatch = 0;
+
+  const walk = (node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const raw = node.textContent || "";
+      if (!raw || !raw.trim()) return;
+      const tokens = raw.match(/\S+\s*|\s+/g) || [raw];
+      let needsWrap = false;
+      const plan = [];
+      for (const tok of tokens) {
+        if (!tok.trim()) {
+          plan.push({ tok, wrap: false, delay: 0 });
+          continue;
+        }
+        if (wordIdx >= born.length) {
+          born.push(now + newInBatch * STAGGER_MS);
+          newInBatch += 1;
+        }
+        const age = now - born[wordIdx];
+        wordIdx += 1;
+        if (age < FADE_MS) {
+          needsWrap = true;
+          plan.push({ tok, wrap: true, delay: Math.round(-age) });
+        } else {
+          plan.push({ tok, wrap: false, delay: 0 });
+        }
+      }
+      if (!needsWrap) return;
+      const frag = document.createDocumentFragment();
+      for (const item of plan) {
+        if (item.wrap) {
+          const span = document.createElement("span");
+          span.className = "reveal-word";
+          if (item.delay !== 0) span.style.animationDelay = `${item.delay}ms`;
+          span.textContent = item.tok;
+          frag.append(span);
+        } else {
+          frag.append(document.createTextNode(item.tok));
+        }
+      }
+      node.replaceWith(frag);
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE || SKIP_TAGS.has(node.tagName)) return;
+    for (const child of Array.from(node.childNodes)) walk(child);
+  };
+  walk(turn.content);
+}
+
 function paintTurn(turn) {
   const near = nearBottom();
   turn.content.textContent = "";
   if (turn.text) {
     turn.content.insertAdjacentHTML("beforeend", renderMarkdown(displayText(turn.text, { streaming: state.streaming })));
     enhance(turn.content);
+    if (state.streaming) applyLiveWordFade(turn);
   }
   const treeHidesWait = Boolean(
     state.streaming
@@ -4253,9 +4333,26 @@ function paintTurn(turn) {
     && !turn.text
     && !(turn.narrationVisible && turn.narration.textContent)
   );
-  turn.status.hidden = !state.streaming || treeHidesWait;
+  const hasText = Boolean(turn.text && turn.text.trim());
+  const hideDotsForText = hasText && !(turn.narrationVisible && turn.narration.textContent);
+  turn.status.hidden = !state.streaming || treeHidesWait || hideDotsForText;
   turn.row.hidden = treeHidesWait;
-  turn.narration.hidden = !(turn.narrationVisible && turn.narration.textContent);
+  if (!turn.narrationVisible) {
+    if (state.streaming && !treeHidesWait && !hasText) {
+      if (turn.narration.textContent !== "Thinking…" || turn.narration.hidden) {
+        turn.narration.textContent = "Thinking…";
+        turn.narration.classList.remove("reveal-word");
+        void turn.narration.offsetWidth;
+        turn.narration.classList.add("reveal-word");
+      }
+      turn.narration.hidden = false;
+    } else {
+      turn.narration.textContent = "";
+      turn.narration.hidden = true;
+    }
+  } else {
+    turn.narration.hidden = !turn.narration.textContent;
+  }
   if (!turn.text && !state.streaming) turn.row.remove();
   if (near) scrollToBottom(true);
 }
@@ -4283,7 +4380,214 @@ function touchTurn() {
   scheduleTurnPaint(ensureTurn());
 }
 
+
+// Word-by-word smooth fade-in reveal for buffered final replies:
+// renders the final Markdown once into a detached stage, then mounts words (and atomic blocks like
+// code blocks/tables/images) progressively from the top down so each word softly fades in while the
+// next words keep flowing in behind it. Unwraps temporary word spans once finished.
+let activeRevealCancel = null;
+function cancelActiveReveal() {
+  if (typeof activeRevealCancel === "function") {
+    const fn = activeRevealCancel;
+    activeRevealCancel = null;
+    fn();
+  }
+}
+function startStreamingReveal(turn, fullText) {
+  cancelActiveReveal();
+  const bubble = turn && turn.bubble;
+  const content = turn && turn.content;
+  const row = turn && turn.row;
+  if (!bubble || !content || !row || !fullText || !fullText.trim()) return false;
+  if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return false;
+
+  const rendered = displayText(fullText, { streaming: false });
+  const stage = document.createElement("div");
+  stage.insertAdjacentHTML("beforeend", renderMarkdown(rendered));
+  enhance(stage);
+
+  const ATOMIC_TAGS = new Set(["PRE", "TABLE", "HR", "IMG", "VIDEO", "AUDIO", "SVG", "IFRAME", "BUTTON"]);
+  const steps = [];
+  const wordSpans = [];
+  const getRoot = () => content;
+
+  const ensureMounted = (shell, getParent) => {
+    let isMounted = false;
+    return () => {
+      if (!isMounted) {
+        getParent().append(shell);
+        isMounted = true;
+      }
+      return shell;
+    };
+  };
+
+  const collect = (node, getParent) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const raw = node.textContent || "";
+      if (!raw) return;
+      if (!raw.trim()) {
+        if (getParent !== getRoot) {
+          steps.push(() => { getParent().append(document.createTextNode(raw)); });
+        }
+        return;
+      }
+      const tokens = raw.match(/\S+\s*|\s+/g) || [raw];
+      for (const tok of tokens) {
+        if (!tok.trim()) {
+          steps.push(() => { getParent().append(document.createTextNode(tok)); });
+          continue;
+        }
+        steps.push(() => {
+          const span = document.createElement("span");
+          span.className = "reveal-word";
+          span.textContent = tok;
+          wordSpans.push(span);
+          getParent().append(span);
+        });
+      }
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    if (
+      ATOMIC_TAGS.has(node.tagName)
+      || node.classList.contains("code-block")
+      || node.classList.contains("table-wrap")
+    ) {
+      steps.push(() => {
+        node.classList.add("reveal-chunk-in");
+        getParent().append(node);
+      });
+      return;
+    }
+    const shell = node.cloneNode(false);
+    const getShell = ensureMounted(shell, getParent);
+    const children = Array.from(node.childNodes);
+    if (!children.length) {
+      steps.push(() => { getParent().append(shell); });
+      return;
+    }
+    for (const child of children) {
+      collect(child, getShell);
+    }
+  };
+
+  for (const child of Array.from(stage.childNodes)) {
+    collect(child, getRoot);
+  }
+  if (!steps.length) return false;
+
+  // Start at 24ms/word and double speed every 5 seconds (24ms -> 12ms -> 6ms -> ...), no cap.
+  const BASE_WORD_MS = 24;
+  const RAMP_MS = 5000;
+  const wordsByTime = (elapsed) => {
+    const fullBuckets = Math.floor(elapsed / RAMP_MS);
+    const rem = elapsed - fullBuckets * RAMP_MS;
+    const effectiveMs = RAMP_MS * (Math.pow(2, fullBuckets) - 1) + rem * Math.pow(2, fullBuckets);
+    return Math.floor(effectiveMs / BASE_WORD_MS) + 1;
+  };
+  const startTime = performance.now();
+  let rafId = 0;
+  let unwrapTimer = 0;
+  let mounted = 0;
+  let userScrolled = false;
+
+  row.hidden = false;
+  if (!content.isConnected) bubble.append(content);
+  content.textContent = "";
+  const stick = nearBottom();
+
+  // Scroll only enough to reveal incoming text while keeping the top of this reply pinned cleanly
+  // right below the floating avatar/name pill.
+  const keepReplyTopVisible = () => {
+    if (!stick || userScrolled || jumpAnim) return;
+    const logRect = els.log.getBoundingClientRect();
+    const rowRect = row.getBoundingClientRect();
+    const rowTopInLog = els.log.scrollTop + (rowRect.top - logRect.top);
+    const idRect = identityEl ? identityEl.getBoundingClientRect() : null;
+    const topClearance = idRect && idRect.height > 0
+      ? Math.max(16, Math.round(idRect.bottom - logRect.top) + 12)
+      : 48;
+    const desiredTop = Math.max(0, Math.round(rowTopInLog - topClearance));
+    const maxBottom = Math.max(0, els.log.scrollHeight - els.log.clientHeight);
+    const target = Math.min(maxBottom, desiredTop);
+    if (target > els.log.scrollTop) {
+      els.log.scrollTop = target;
+    }
+  };
+
+  const onUserInteract = () => { userScrolled = true; };
+  els.log.addEventListener("wheel", onUserInteract, { passive: true });
+  els.log.addEventListener("touchstart", onUserInteract, { passive: true });
+
+  const detachListeners = () => {
+    els.log.removeEventListener("wheel", onUserInteract);
+    els.log.removeEventListener("touchstart", onUserInteract);
+  };
+
+  const unwrapWords = () => {
+    if (unwrapTimer) { clearTimeout(unwrapTimer); unwrapTimer = 0; }
+    for (const span of wordSpans) {
+      if (span.isConnected) span.replaceWith(document.createTextNode(span.textContent || ""));
+    }
+    wordSpans.length = 0;
+    if (content.isConnected) content.normalize();
+  };
+
+  const finishReveal = (immediate = false) => {
+    if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+    detachListeners();
+    if (activeRevealCancel === cancelReveal) activeRevealCancel = null;
+    if (!row.isConnected) {
+      unwrapWords();
+      return;
+    }
+    row.hidden = false;
+    while (mounted < steps.length) {
+      steps[mounted++]();
+    }
+    turn.text = fullText;
+    row.hermesMiniMsg.text = fullText;
+    attachMedia(bubble, fullText);
+    if (!row.querySelector(":scope > .msg-actions")) addMessageActions(row);
+    keepReplyTopVisible();
+    if (immediate) {
+      unwrapWords();
+    } else {
+      unwrapTimer = setTimeout(unwrapWords, 260);
+    }
+  };
+  const cancelReveal = () => finishReveal(true);
+  activeRevealCancel = cancelReveal;
+
+  const step = (now) => {
+    if (!row.isConnected) {
+      detachListeners();
+      unwrapWords();
+      if (activeRevealCancel === cancelReveal) activeRevealCancel = null;
+      return;
+    }
+    const elapsed = Math.max(0, now - startTime);
+    const target = Math.min(steps.length, wordsByTime(elapsed));
+    if (target > mounted) {
+      while (mounted < target) {
+        steps[mounted++]();
+      }
+      keepReplyTopVisible();
+    }
+    if (mounted >= steps.length) {
+      finishReveal(false);
+      return;
+    }
+    rafId = requestAnimationFrame(step);
+  };
+  rafId = requestAnimationFrame(step);
+  return true;
+}
+
 function finishTurn() {
+  state.bufferedText = "";
+  state.expectSteerAck = false;
   const turn = state.turn;
   state.streaming = false;
   state.hiddenTurn = false;
@@ -4302,12 +4606,17 @@ function finishTurn() {
     turn.raf = 0;
     turn.timer = 0;
     turn.text = displayText(turn.text);
-    paintTurn(turn);
     turn.status.remove(); // the finished reply keeps only its text
+    const streamingReveal = Boolean(turn.revealBuffered && turn.text && startStreamingReveal(turn, turn.text));
+    if (!streamingReveal) {
+      paintTurn(turn);
+    }
     if (turn.text) {
       turn.row.hermesMiniMsg.text = turn.text;
-      attachMedia(turn.bubble, turn.text);
-      if (!turn.row.querySelector(":scope > .msg-actions")) addMessageActions(turn.row);
+      if (!streamingReveal) {
+        attachMedia(turn.bubble, turn.text);
+        if (!turn.row.querySelector(":scope > .msg-actions")) addMessageActions(turn.row);
+      }
       if (activity.hasPendingAnchor()) {
         activity.attachBubbleAnchor({ rowEl: turn.row, text: turn.text, rowId: turn.row.hermesMiniMsg.rowId });
       }
@@ -4456,8 +4765,13 @@ function hideNarration() {
   const turn = state.turn;
   if (turn) {
     turn.narrationVisible = false;
-    turn.narration.textContent = "";
-    turn.narration.hidden = true;
+    if (state.streaming) {
+      turn.narration.textContent = "Thinking…";
+      turn.narration.hidden = false;
+    } else {
+      turn.narration.textContent = "";
+      turn.narration.hidden = true;
+    }
   }
 }
 
@@ -4545,6 +4859,7 @@ function onEvent(event) {
       state.streaming = true;
       state.sealedSegment = "";
       state.stoppedByUser = false;
+      state.expectSteerAck = false;
       activity.startTurn(payload.turn_id || null);
       const n = state.narration;
       n.token += 1;
@@ -4572,8 +4887,19 @@ function onEvent(event) {
         updateComposer();
         break;
       }
+      if (activity.hasActiveTree() && !state.expectSteerAck) {
+        // Never stream mid-turn text live into a bubble while the activity tree is running:
+        // buffer it silently until message.interim / tool.start (paraphrased into the tree)
+        // or message.complete (drawn cleanly as the final answer bubble).
+        state.bufferedText = (state.bufferedText || "") + chunk.text;
+        updateComposer();
+        break;
+      }
       const turn = ensureTurn();
-      if (activity.hasActiveTree()) activity.finalizeActiveForBubble({ rowEl: turn.row });
+      if (activity.hasActiveTree() && state.expectSteerAck) {
+        activity.finalizeActiveForBubble({ rowEl: turn.row });
+        state.expectSteerAck = false;
+      }
       // Assistant text has started: the narration line steps aside until the next tool round.
       hideNarration();
       turn.text += chunk.text;
@@ -4582,7 +4908,9 @@ function onEvent(event) {
       break;
     }
     case "message.complete": {
-      const text = typeof payload.text === "string" && payload.text.trim() ? payload.text : null;
+      const buffered = (state.bufferedText || "").trim();
+      state.bufferedText = "";
+      const text = (typeof payload.text === "string" && payload.text.trim()) ? payload.text : (buffered || null);
       if (state.hiddenTurn || (text && isSilenceMarker(text))) {
         // A hidden turn, or "NO_REPLY" and friends (the agent chose not to answer, usually a background-task
         // check-in): show nothing.
@@ -4606,10 +4934,12 @@ function onEvent(event) {
       const seededTail = text && state.turn && state.turn.seeded &&
         squashSpace(displayText(state.turn.text)).endsWith(squashSpace(displayText(text)));
       if (text && !repeat && !seededTail) {
+        const shouldReveal = Boolean(buffered) || activity.hasActiveTree();
         if (activity.hasActiveTree()) {
           activity.finalizeActiveForBubble({ rowEl: ensureTurn().row, matchText: displayText(text) });
         }
         ensureTurn().text = text;
+        if (shouldReveal) ensureTurn().revealBuffered = true;
       } else if (seededTail && state.turn) {
         // The reply is already on screen from inflight; finishTurn()'s attachBubbleAnchor then pins the outline to this
         // row by text and durable row id instead of guessing from the sealed segment.
@@ -4638,8 +4968,9 @@ function onEvent(event) {
       break;
     }
     case "message.interim": {
-      // Commentary beside tool calls. Streamed text is already on screen, so this only closes its bubble; text that
-      // was not streamed is drawn as its own finished bubble. Either way the next text starts a new bubble.
+      // Commentary beside tool calls. The opening acknowledgment (before any activity tree starts, or right after a
+      // user steer) stays a normal chat bubble. Any succeeding interim update while the activity tree is already
+      // running is folded into that tree instead of splitting the turn into extra bubbles and trees.
       const stream = state.stream;
       if (stream && typeof payload.segment === "number" && (!payload.turn_id || payload.turn_id === stream.turnId)) {
         if (payload.segment < stream.segment) break; // a seal already applied, sent again
@@ -4648,16 +4979,32 @@ function onEvent(event) {
       }
       const text = typeof payload.text === "string" ? payload.text.trim() : "";
       if (!text || isSilenceMarker(text) || state.hiddenTurn) break;
-      if (!payload.already_streamed) {
+      const shown = displayText(text);
+      const hasMedia = /MEDIA:|!\[[^\]]*\]\([^)]+\)/i.test(text);
+      if (activity.hasActiveTree() && !state.expectSteerAck && !hasMedia && shown) {
+        state.bufferedText = "";
+        activity.onInterimNote(shown);
+        if (state.turn && state.turn.row) {
+          state.turn.row.remove();
+          state.turn = null;
+        }
+        touchTurn();
+        break;
+      }
+      state.expectSteerAck = false;
+      const needsBufferedFill = !payload.already_streamed || !state.turn || !state.turn.text.trim();
+      state.bufferedText = "";
+      if (needsBufferedFill) {
         sealSegment();
         const interimTurn = ensureTurn();
         if (activity.hasActiveTree()) {
-          activity.finalizeActiveForBubble({ rowEl: interimTurn.row, matchText: displayText(text) });
+          activity.finalizeActiveForBubble({ rowEl: interimTurn.row, matchText: shown });
         }
         interimTurn.text = text;
+        interimTurn.revealBuffered = true;
       } else if (activity.hasActiveTree()) {
         const interimTurn = ensureTurn();
-        activity.finalizeActiveForBubble({ rowEl: interimTurn.row, matchText: displayText(text) });
+        activity.finalizeActiveForBubble({ rowEl: interimTurn.row, matchText: shown });
       }
       sealSegment();
       if (state.streaming) ensureTurn();
@@ -4675,7 +5022,25 @@ function onEvent(event) {
     }
     case "tool.start": {
       if (state.hiddenTurn) break;
-      // Tool names are never shown. Text written before the tool becomes its own bubble (sealSegment).
+      // If text streamed while an activity tree is already active (succeeding interim commentary), fold it into
+      // the active tree instead of leaving an extra bubble between tool steps.
+      if (activity.hasActiveTree() && !state.expectSteerAck) {
+        const pendingText = (state.bufferedText || (state.turn && state.turn.text) || "").trim();
+        state.bufferedText = "";
+        if (pendingText) {
+          const hasMedia = /MEDIA:|!\[[^\]]*\]\([^)]+\)/i.test(pendingText);
+          if (!hasMedia && !isSilenceMarker(pendingText)) {
+            const shown = displayText(pendingText);
+            if (shown) activity.onInterimNote(shown);
+            if (state.turn && state.turn.row) state.turn.row.remove();
+            state.turn = null;
+          }
+        }
+      }
+      if (state.expectSteerAck && state.turn && state.turn.text && state.turn.text.trim()) {
+        state.expectSteerAck = false;
+      }
+      // Tool names are never shown. Text written before the first tool becomes its own bubble (sealSegment).
       sealSegment();
       const turn = state.turn || (state.streaming ? ensureTurn() : null);
       const label = narrationLabel(payload.name);
@@ -4890,11 +5255,16 @@ function closeTurnRow(turn) {
     turn.row.remove(); // only the typing dots so far: nothing to keep
   } else {
     turn.text = text;
-    paintTurn(turn);
     turn.status.remove();
-    turn.row.hermesMiniMsg.text = text;
-    attachMedia(turn.bubble, text);
-    if (!turn.row.querySelector(":scope > .msg-actions")) addMessageActions(turn.row);
+    const streamingReveal = Boolean(turn.revealBuffered && startStreamingReveal(turn, displayText(text)));
+    if (!streamingReveal) {
+      paintTurn(turn);
+      turn.row.hermesMiniMsg.text = text;
+      attachMedia(turn.bubble, text);
+      if (!turn.row.querySelector(":scope > .msg-actions")) addMessageActions(turn.row);
+    } else {
+      turn.row.hermesMiniMsg.text = text;
+    }
   }
   state.turn = null;
 }
@@ -6094,6 +6464,7 @@ async function steer() {
   let result;
   try {
     result = await rpc("session.steer", { session_id: state.liveSid, text });
+    if (result && result.status !== "rejected") state.expectSteerAck = true;
   } catch (error) {
     sysLine(`Could not send: ${errorText(error)}`);
     els.input.value = saved.text;

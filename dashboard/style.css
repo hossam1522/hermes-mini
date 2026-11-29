@@ -2801,11 +2801,32 @@ body:has(.toast-persistent.show) .toast.restart-toast { bottom: calc(env(safe-ar
 .activity-head[aria-expanded="true"] .activity-chevron {
   transform: rotate(90deg);
 }
+.activity-head.no-toggle {
+  cursor: default;
+}
+.activity-head.no-toggle .activity-chevron {
+  display: none;
+}
 .activity-body {
   margin-top: 6px;
   margin-left: 7px;
   padding-left: 16px;
   border-left: 1.5px solid var(--line);
+}
+.activity-body.is-preview {
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.28) 0%, #000 22%, #000 100%);
+  mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.28) 0%, #000 22%, #000 100%);
+}
+.activity-steps.is-rolling {
+  animation: activity-roll-up 340ms cubic-bezier(0.22, 0.72, 0.28, 1) both;
+}
+@keyframes activity-roll-up {
+  from { transform: translateY(var(--roll-shift, 28px)); }
+  to { transform: translateY(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .activity-steps.is-rolling { animation: none; }
 }
 .activity-body[hidden],
 .activity-stopped[hidden],
@@ -3026,4 +3047,41 @@ body:has(.toast-persistent.show) .toast.restart-toast { bottom: calc(env(safe-ar
   width: 20px;
   height: 20px;
   fill: currentColor;
+}
+
+.activity-step-item.is-entering {
+  animation: activity-step-in 260ms var(--ease-out, ease-out) both;
+}
+@keyframes activity-step-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .activity-step-item.is-entering { animation: none; }
+}
+
+/* Soft fade-in for each revealed word (and atomic block) of a buffered final reply. */
+.reveal-word {
+  animation: reveal-word-fade 220ms ease-out both;
+}
+@keyframes reveal-word-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.reveal-chunk-in {
+  animation: reveal-chunk-fade 280ms cubic-bezier(0.22, 0.72, 0.28, 1) both;
+}
+@keyframes reveal-chunk-fade {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .reveal-word,
+  .reveal-chunk-in { animation: none; }
 }

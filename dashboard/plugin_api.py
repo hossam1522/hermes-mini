@@ -112,10 +112,12 @@ def _narration_tree_system_prompt(has_title: bool) -> str:
     return (
         base
         + "Compare the newest activity against the steps already listed. "
-        "Only add a new row when the assistant has clearly moved to a NEW subject, item, source, or distinct phase "
-        '(such as finishing one app/item and starting the next, or shifting to writing the comparison). '
-        "If it is still doing follow-up checks on the SAME subject already listed, stay quiet. "
-        'Output ONLY valid JSON: either {"step": "<new subject/milestone, 5-12 words>"} or {"step": null}.'
+        "Add a new, concrete step whenever the assistant takes a distinct new action "
+        "(such as running a new search, opening a specific page or source, pulling or inspecting a photo or file, "
+        "running a calculation or script, verifying a detail, or moving to the next item). "
+        "Prefer specific, granular updates over lumping several actions together; stay quiet ONLY if the newest "
+        "activity is an exact repeat or retry of the last step already listed. "
+        'Output ONLY valid JSON: either {"step": "<specific current action, 5-12 words>"} or {"step": null}.'
     )
 
 
@@ -239,6 +241,11 @@ def _build_user_message(body: dict[str, Any]) -> str:
                 if thought:
                     lines.append(f"- {core.agent_identity()['name']} is thinking: {thought}")
                 continue
+            if kind == "interim":
+                note = _clip(event.get("text"), MAX_THINKING_CHARS)
+                if note:
+                    lines.append(f"- {core.agent_identity()['name']} mid-turn note (paraphrase briefly if new progress, ignore repeated acknowledgments): {note}")
+                continue
             name = _clip(event.get("name"), 80)
             if not name:
                 continue
@@ -334,6 +341,13 @@ def _build_tree_user_message(body: dict[str, Any]) -> str:
             lines.append(line)
     if lines:
         parts.append("Newest activity, oldest first:\n" + "\n".join(lines))
+    if body.get("force"):
+        elapsed = int(body.get("elapsed_s") or 90)
+        parts.append(
+            f"IMPORTANT: {elapsed} seconds have passed since the last update in this tree, so the user may think "
+            "work is stuck. You MUST return a fresh, non-null step describing what is currently in progress, being "
+            "retried, or being checked right now (different from every step already shown — do NOT return null)."
+        )
     return "\n\n".join(parts) or "The assistant is working."
 
 
@@ -2992,6 +3006,19 @@ def _reconcile_running_trees(sid: str, trees: list[dict[str, Any]], conn: sqlite
                     failed_idx = idx
                     boundary_idx = idx
                     break
+                # Mid-turn interim commentary attached to tool calls belongs inside the running tree,
+                # not as the final reply — keep scanning so leaving and returning mid-turn resumes
+                # the same branch instead of prematurely closing it.
+                has_tool_calls = False
+                for m in slot_members[idx]:
+                    raw_tc = m["tool_calls"]
+                    if isinstance(raw_tc, str) and raw_tc.strip() and raw_tc.strip() != "[]":
+                        has_tool_calls = True
+                        break
+                if not has_tool_calls and idx + 1 < len(rows) and (rows[idx + 1]["role"] or "").lower() == "tool":
+                    has_tool_calls = True
+                if has_tool_calls:
+                    continue
                 visible_text = _row_text(r)
                 if visible_text and visible_text not in _ACTIVITY_SILENCE_MARKERS and not _is_silence_marker(visible_text):
                     reply_idx = idx

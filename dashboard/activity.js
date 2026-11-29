@@ -3,12 +3,14 @@
 
 const ACTIVITY_API = "/api/plugins/hermes-mini/activity";
 const NARRATE_API = "/api/plugins/hermes-mini/narrate";
-const SETTLE_MS = 1500;
-const MIN_GAP_MS = 4000;
+const SETTLE_MS = 700;
+const MIN_GAP_MS = 1800;
 const QUIET_POLL_MS = 25000;
+const HEARTBEAT_MS = 90000;
 const MAX_EVENTS = 12;
 const MAX_PREVIOUS = 20;
 const MAX_STEP_IMAGES = 8;
+const RUNNING_COLLAPSED_LINES = 3;
 const MAX_IMAGE_REF_CHARS = 500;
 const MAX_STEP_URLS = 8;
 const MAX_URL_CHARS = 500;
@@ -644,7 +646,8 @@ export function createActivity(deps = {}) {
     perfNow = () => (typeof performance !== "undefined" ? performance.now() : Date.now()),
   } = deps;
 
-  let currentRequest = "";
+  const requestsBySid = new Map();
+  const getRequestFor = (sid) => requestsBySid.get(sid || getStoredId() || "") || "";
   let currentTurnId = null;
   let active = null;
   let pendingAnchorTree = null;
@@ -823,37 +826,67 @@ export function createActivity(deps = {}) {
     const displaySteps = tree.steps.length ? tree.steps : (tree.placeholder ? [tree.placeholder] : []);
     const activeStepText = displaySteps.length ? displaySteps[displaySteps.length - 1] : "";
 
+    const previewing = Boolean(running && tree.collapsed);
     let headLabel = "";
-    let headShimmer = false;
-    if (tree.collapsed && running) {
-      headLabel = activeStepText || tree.title || "Working";
-      headShimmer = Boolean(headLabel);
-    } else if (tree.collapsed) {
+    const headShimmer = false;
+    if (tree.collapsed && !running) {
       headLabel = tree.title || displaySteps[0] || "Activity";
     } else {
       headLabel = tree.title || (displaySteps.length ? "Working on your request" : "Working");
     }
 
+    const setWordFadeText = (targetEl, text, animate) => {
+      if (!animate || !text) {
+        targetEl.textContent = text || "";
+        return;
+      }
+      const tokens = String(text).match(/\S+\s*|\s+/g) || [String(text)];
+      targetEl.textContent = "";
+      let wordIdx = 0;
+      for (const tok of tokens) {
+        if (!tok.trim()) {
+          targetEl.append(createElNode("span", "", tok));
+          continue;
+        }
+        const span = createElNode("span", "reveal-word", tok);
+        if (span.style) span.style.animationDelay = `${wordIdx * 24}ms`;
+        wordIdx += 1;
+        targetEl.append(span);
+      }
+    };
+
     if (tree.typingEl) tree.typingEl.hidden = !running;
-    tree.headTextEl.textContent = headLabel;
+    const headChanged = running && Boolean(headLabel) && headLabel !== tree.lastHeadLabel;
+    setWordFadeText(tree.headTextEl, headLabel, headChanged);
+    tree.lastHeadLabel = headLabel;
     tree.headTextEl.classList.toggle("narration", headShimmer);
     tree.headTextEl.classList.toggle("is-shimmer", headShimmer);
 
-    tree.bodyEl.hidden = Boolean(tree.collapsed);
+    const canToggle = !running || displaySteps.length > RUNNING_COLLAPSED_LINES;
+    tree.headBtn.classList.toggle("no-toggle", !canToggle);
+    tree.bodyEl.hidden = Boolean(tree.collapsed && !running);
+    tree.bodyEl.classList.toggle("is-preview", previewing && displaySteps.length > RUNNING_COLLAPSED_LINES);
 
     tree.renderGen = (tree.renderGen || 0) + 1;
     const renderGen = tree.renderGen;
+    const prevSeen = Number.isInteger(tree.seenStepCount) ? tree.seenStepCount : displaySteps.length;
     tree.stepsEl.textContent = "";
-    for (let i = 0; i < displaySteps.length; i += 1) {
+    const startIdx = previewing && displaySteps.length > RUNNING_COLLAPSED_LINES
+      ? displaySteps.length - RUNNING_COLLAPSED_LINES
+      : 0;
+    for (let i = startIdx; i < displaySteps.length; i += 1) {
       const itemEl = createElNode("div", "activity-step-item");
-      const stepEl = createElNode("div", "activity-step", displaySteps[i]);
+      const isEntering = running && i >= prevSeen;
+      if (isEntering) itemEl.classList.add("is-entering");
+      const stepEl = createElNode("div", "activity-step");
+      setWordFadeText(stepEl, displaySteps[i], isEntering);
       const isLast = i === displaySteps.length - 1;
       if (running && isLast) stepEl.classList.add("is-active", "narration");
       itemEl.append(stepEl);
       const urls = tree.steps.length
         ? (Array.isArray(tree.stepUrls?.[i]) ? tree.stepUrls[i] : [])
         : (tree.pendingUrls || []);
-      if (urls.length && !tree.collapsed) {
+      if (urls.length && (!tree.collapsed || running)) {
         const urlsEl = createElNode("div", "activity-urls");
         for (const href of urls) {
           const link = createElNode("a", "activity-url");
@@ -870,13 +903,33 @@ export function createActivity(deps = {}) {
       const imgs = tree.steps.length
         ? (Array.isArray(tree.stepImages?.[i]) ? tree.stepImages[i] : [])
         : (tree.pendingImages || []);
-      if (imgs.length && !tree.collapsed) {
+      if (imgs.length && (!tree.collapsed || running)) {
         const thumbsEl = createElNode("div", "activity-thumbs");
         thumbsEl.hidden = true;
         itemEl.append(thumbsEl);
         hydrateStepThumbs(tree, thumbsEl, imgs, renderGen);
       }
       tree.stepsEl.append(itemEl);
+    }
+    const rolled = previewing && displaySteps.length > RUNNING_COLLAPSED_LINES && displaySteps.length > prevSeen;
+    if (tree.stepsEl.classList) {
+      tree.stepsEl.classList.remove("is-rolling");
+      if (rolled) {
+        const lastItem = tree.stepsEl.children[tree.stepsEl.children.length - 1];
+        const shiftPx = lastItem && typeof lastItem.offsetHeight === "number" && lastItem.offsetHeight > 0
+          ? lastItem.offsetHeight + 8
+          : 28;
+        if (tree.stepsEl.style && typeof tree.stepsEl.style.setProperty === "function") {
+          tree.stepsEl.style.setProperty("--roll-shift", `${shiftPx}px`);
+        }
+        if (typeof tree.stepsEl.offsetWidth === "number") void tree.stepsEl.offsetWidth;
+        tree.stepsEl.classList.add("is-rolling");
+      }
+    }
+    if (tree.steps.length > prevSeen) {
+      tree.seenStepCount = tree.steps.length;
+    } else if (displaySteps.length > prevSeen && !tree.steps.length) {
+      tree.seenStepCount = displaySteps.length;
     }
 
     const showStopped = tree.status === "stopped";
@@ -978,6 +1031,7 @@ export function createActivity(deps = {}) {
       pendingImages: [],
       stepUrls,
       pendingUrls: [],
+      seenStepCount: steps.length,
       loadedUrls: new Map(),
       renderGen: 0,
       placeholder: "",
@@ -997,6 +1051,7 @@ export function createActivity(deps = {}) {
       inflight: false,
       timer: 0,
       lastCompletedAt: 0,
+      lastStepAt: perfNow(),
       token: 0,
       targetRow: null,
       el: null,
@@ -1004,6 +1059,11 @@ export function createActivity(deps = {}) {
     };
     buildTreeDOM(tree);
     return tree;
+  }
+
+  function heartbeatRemainingMs(tree) {
+    const since = perfNow() - (tree.lastStepAt || perfNow());
+    return Math.max(0, HEARTBEAT_MS - since);
   }
 
   function scheduleCheck(tree, baseDelay = SETTLE_MS) {
@@ -1019,7 +1079,7 @@ export function createActivity(deps = {}) {
       if (active !== tree || tree.status !== "running") return;
       if (isHidden()) return;
       if (tree.dirty && !tree.inflight) {
-        void requestTreeStep(tree);
+        void requestTreeStep(tree, { force: false });
       } else {
         scheduleCheck(tree, QUIET_POLL_MS);
       }
@@ -1041,6 +1101,7 @@ export function createActivity(deps = {}) {
     if (!Array.isArray(tree.stepUrls)) tree.stepUrls = [];
     tree.stepUrls.push(attachedUrls);
     tree.placeholder = "";
+    tree.lastStepAt = perfNow();
     return true;
   }
 
@@ -1066,14 +1127,33 @@ export function createActivity(deps = {}) {
     return added;
   }
 
-  async function requestTreeStep(tree) {
+  function fallbackHeartbeatStep(tree) {
+    const mins = Math.max(1, Math.round((Date.now() - (tree.startedAt || Date.now())) / 60000));
+    const lastEv = tree.events.length ? tree.events[tree.events.length - 1] : null;
+    const base = lastEv && lastEv.status === "running"
+      ? "Still waiting on the current step"
+      : "Still working through the remaining checks";
+    const candidates = [
+      `${base} (${mins}m in)`,
+      `Continuing work on this task (${mins}m elapsed)`,
+      `Still making progress (${mins}m elapsed)`,
+    ];
+    for (const c of candidates) {
+      if (!tree.steps.some((existing) => normStepKey(existing) === normStepKey(c))) return c;
+    }
+    return `Still working (${mins}m ${Math.floor((Date.now() / 1000) % 60)}s)`;
+  }
+
+  async function requestTreeStep(tree, { force = false } = {}) {
     if (!api || active !== tree || tree.status !== "running" || tree.inflight) return;
     const events = tree.events.slice(-MAX_EVENTS);
     if (tree.thinking) events.push({ kind: "thinking", text: tree.thinking.slice(-400) });
-    if (!events.length) return;
+    if (!events.length && !force) return;
+    const elapsedSec = Math.max(0, Math.round((perfNow() - (tree.lastStepAt || perfNow())) / 1000));
     const callToken = tree.token;
     tree.inflight = true;
     tree.dirty = false;
+    let addedStep = false;
     try {
       const stick = nearBottom();
       const data = await api(NARRATE_API, {
@@ -1081,10 +1161,12 @@ export function createActivity(deps = {}) {
         headers: { "Content-Type": "application/json", Accept: "application/json" },
         body: JSON.stringify({
           mode: "tree",
-          request: String(currentRequest || "").slice(0, 300),
+          request: String(getRequestFor(tree.sid)).slice(0, 300),
           title: tree.title || "",
           previous: tree.steps.slice(-MAX_PREVIOUS),
-          events,
+          events: events.length ? events : [{ kind: "thinking", text: "Continuing current task" }],
+          force: Boolean(force),
+          elapsed_s: elapsedSec,
         }),
       });
       if (callToken !== tree.token || active !== tree || tree.status !== "running") return;
@@ -1098,6 +1180,10 @@ export function createActivity(deps = {}) {
       const newStep = typeof data?.step === "string" ? data.step : "";
       if (pushStep(tree, newStep)) {
         changed = true;
+        addedStep = true;
+      } else if (force && pushStep(tree, fallbackHeartbeatStep(tree))) {
+        changed = true;
+        addedStep = true;
       } else {
         const flushedImgs = flushPendingImagesToCurrentStep(tree);
         const flushedUrls = flushPendingUrlsToCurrentStep(tree);
@@ -1109,7 +1195,12 @@ export function createActivity(deps = {}) {
         void saveTree(tree);
       }
     } catch {
-      /* narration is cosmetic; leave existing steps untouched */
+      if (force && callToken === tree.token && active === tree && tree.status === "running" && !addedStep) {
+        if (pushStep(tree, fallbackHeartbeatStep(tree))) {
+          renderTreeDOM(tree);
+          void saveTree(tree);
+        }
+      }
     } finally {
       if (callToken === tree.token) {
         tree.inflight = false;
@@ -1151,8 +1242,9 @@ export function createActivity(deps = {}) {
       loadedUrls: new Map(),
       renderGen: 0,
       placeholder: cleanPlaceholder(label),
+      seenStepCount: 0,
       status: "running",
-      collapsed: false,
+      collapsed: true,
       showStoppedNote: false,
       startedAt: nowMs() / 1000,
       endedAt: 0,
@@ -1263,6 +1355,18 @@ export function createActivity(deps = {}) {
     return true;
   }
 
+  function onInterimNote(rawText) {
+    if (!active || active.status !== "running") return false;
+    const collapsed = String(rawText || "").replace(/\s+/g, " ").trim();
+    if (!collapsed) return false;
+    const clipped = collapsed.length > 260 ? collapsed.slice(0, 257).trimEnd() + "…" : collapsed;
+    active.events.push({ kind: "interim", text: clipped });
+    if (active.events.length > MAX_EVENTS * 3) active.events = active.events.slice(-MAX_EVENTS * 2);
+    active.dirty = true;
+    scheduleCheck(active, SETTLE_MS);
+    return true;
+  }
+
   function finalizeActiveForBubble({ rowEl = null, matchText = "", rowId = null, expectReply = true } = {}) {
     if (!active) return null;
     const tree = active;
@@ -1363,7 +1467,7 @@ export function createActivity(deps = {}) {
       flushPendingUrlsToCurrentStep(tree);
     }
     if (!tree.title) {
-      tree.title = cleanPlaceholder(currentRequest).slice(0, 80) || "Working on your request";
+      tree.title = cleanPlaceholder(getRequestFor(tree.sid)).slice(0, 80) || "Working on your request";
     }
     if (afterEl) {
       const meta = resolveBubbleMeta(afterEl);
@@ -1374,6 +1478,7 @@ export function createActivity(deps = {}) {
     if (Number.isInteger(afterRowId) && afterRowId > 0) tree.anchorAfterId = afterRowId;
 
     tree.status = "stopped";
+    tree.collapsed = false;
     tree.showStoppedNote = Boolean(showNote);
     tree.endedAt = nowMs() / 1000;
     renderTreeDOM(tree);
@@ -1397,8 +1502,9 @@ export function createActivity(deps = {}) {
     currentTurnId = turnId || null;
   }
 
-  function setRequest(text) {
-    currentRequest = String(text || "");
+  function setRequest(text, sid = null) {
+    const key = sid || getStoredId() || "";
+    requestsBySid.set(key, String(text || ""));
   }
 
   async function loadSessionTrees(sid) {
@@ -1441,7 +1547,7 @@ export function createActivity(deps = {}) {
     const runningRec = [...trees].reverse().find((t) => t && t.status === "running");
     if (!runningRec || active) return null;
     const restored = fromSavedRecord(runningRec, key || "");
-    restored.collapsed = false;
+    restored.collapsed = true;
     restored.showStoppedNote = false;
     renderTreeDOM(restored);
     renderedIds.add(restored.id);
@@ -1571,6 +1677,7 @@ export function createActivity(deps = {}) {
     onToolComplete,
     onThinking,
     onStatusLine,
+    onInterimNote,
     finalizeActiveForBubble,
     attachBubbleAnchor,
     markStopped,

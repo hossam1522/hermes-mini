@@ -125,9 +125,10 @@ _APP_SOURCES = {"tui"}
 # operator's app-instructions.md is appended after it, never replacing the acknowledgement.
 _DEFAULT_APP_INSTRUCTIONS = (
     "[TURN RULE] The newest user message outranks whatever you were doing. Before the first "
-    "tool call, your reply must (1) acknowledge what the user just said and (2) state in one "
-    "line what you will do next. Then carry on. If several user messages stacked up, address "
-    "every one of them, not just the last."
+    "tool call, your reply must (1) respond naturally to what the user just said (never use "
+    "the word \"Acknowledged\" or robotic meta-openers) and (2) state in one line what you "
+    "will do next. Then carry on. If several user messages stacked up, address every one of "
+    "them, not just the last."
 )
 
 _DEFAULT_APP_INSTRUCTIONS += (
