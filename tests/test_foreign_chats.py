@@ -413,5 +413,14 @@ class ReadOnlyAppWiringTest(unittest.TestCase):
         self.assertIn(".foreign-row", self.css)
 
 
+    def test_first_run_home_creation_keeps_an_explicitly_requested_chat(self):
+        # A first-run ensureHome() creates the home thread; it must not overwrite the id the drawer asked for,
+        # or tapping a chat (a read-only foreign one included) lands on the empty draft instead.
+        fn = self.app.split("async function attachThread()", 1)[1].split("// The live session id is dead", 1)[0]
+        self.assertIn("const homeBefore = state.homeId;", fn)
+        self.assertIn("const requested = state.viewedId;", fn)
+        self.assertIn("if (fresh && (!requested || requested === homeBefore)) state.viewedId = state.homeId;", fn)
+
+
 if __name__ == "__main__":
     unittest.main()

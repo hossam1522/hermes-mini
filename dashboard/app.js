@@ -1279,8 +1279,13 @@ async function attachThread() {
     return;
   }
   setEmptyState(false);
+  // A brand-new home thread is the chat on screen only when nothing else was asked for. An explicit pick from
+  // the drawer (read-only foreign chats included) must survive a first-run ensureHome(), which creates the home
+  // thread and used to overwrite the requested id, sending the reader back to the empty draft.
+  const homeBefore = state.homeId;
+  const requested = state.viewedId;
   const fresh = await ensureHome();
-  if (fresh) state.viewedId = state.homeId; // a brand-new home thread is the chat on screen
+  if (fresh && (!requested || requested === homeBefore)) state.viewedId = state.homeId;
   const wanted = state.viewedId;
   if (wanted && wanted !== state.homeId) {
     try {
