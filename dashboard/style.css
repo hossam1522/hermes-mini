@@ -360,7 +360,7 @@ input, textarea, select { font-family: inherit; }
 .msg.system { justify-content: center; }
 .bubble { max-width: 85%; padding: 10px 14px; border-radius: var(--radius); overflow-wrap: anywhere; }
 .msg.user .bubble {
-  background: var(--user-gradient);
+  background: var(--user-bg);
   color: var(--user-fg);
   white-space: pre-wrap;
   border-radius: 20px 20px 6px 20px;
