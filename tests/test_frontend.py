@@ -1232,6 +1232,79 @@ assert.equal(avatarEl.src, "avatar-placeholder.png");
         )
         self.assertEqual(proc.returncode, 0, f"node failed:\n{proc.stderr}\n{proc.stdout}")
 
+    def test_identity_fetches_avatar_with_session_token_in_loopback_mode(self):
+        script = r"""
+import assert from "node:assert/strict";
+
+const attrs = new Map();
+const avatarEl = {
+  dataset: {},
+  _src: "",
+  get src() { return this._src; },
+  set src(v) { this._src = v; attrs.set("src", v); },
+  getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+  setAttribute(k, v) { attrs.set(k, String(v)); },
+  addEventListener() {},
+  classList: { remove() {}, add() {} },
+};
+const elements = new Map([["agentAvatar", avatarEl]]);
+globalThis.location = { pathname: "/dashboard-plugins/hermes-mini/" };
+globalThis.document = {
+  title: "",
+  getElementById: (id) => elements.get(id) || null,
+  querySelector: () => null,
+  dispatchEvent: () => {},
+};
+globalThis.window = { __hermesMiniSessionToken: async () => "loopback-secret" };
+globalThis.CustomEvent = class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } };
+
+let blobSeq = 0;
+const revoked = [];
+globalThis.URL.createObjectURL = () => `blob:avatar-${++blobSeq}`;
+globalThis.URL.revokeObjectURL = (u) => { revoked.push(u); };
+
+const statusResponses = [
+  { name: "Hermes", avatar_url: "/api/plugins/hermes-mini/avatar?v=aaa111222333", home_label: "Hermes" },
+  { name: "Hermes", avatar_url: "/api/plugins/hermes-mini/avatar?v=aaa111222333", home_label: "Hermes" },
+  { name: "Hermes", avatar_url: "/api/plugins/hermes-mini/avatar?v=bbb444555666", home_label: "Hermes" },
+];
+const avatarFetches = [];
+globalThis.fetch = async (url, init) => {
+  if (String(url).includes("/status")) {
+    const payload = statusResponses.shift();
+    return { ok: true, status: 200, async json() { return payload; } };
+  }
+  avatarFetches.push({ url, token: init?.headers?.["X-Hermes-Session-Token"] || "" });
+  return { ok: true, status: 200, async blob() { return new Blob(["img"], { type: "image/png" }); } };
+};
+
+const identity = await import(process.argv[1]);
+await identity.boot();
+assert.equal(avatarEl.src, "blob:avatar-1");
+assert.equal(identity.identity().avatar_url, "blob:avatar-1");
+assert.equal(avatarFetches.length, 1);
+assert.equal(avatarFetches[0].token, "loopback-secret");
+
+// Same version hash reuses cached blob URL without re-fetching.
+await identity.loadStatus();
+assert.equal(avatarEl.src, "blob:avatar-1");
+assert.equal(avatarFetches.length, 1);
+
+// New version hash fetches with token and revokes the previous blob URL.
+await identity.loadStatus();
+assert.equal(avatarEl.src, "blob:avatar-2");
+assert.equal(identity.identity().avatar_url, "blob:avatar-2");
+assert.equal(avatarFetches.length, 2);
+assert.equal(avatarFetches[1].token, "loopback-secret");
+assert.deepEqual(revoked, ["blob:avatar-1"]);
+"""
+        proc = subprocess.run(
+            ["node", "--input-type=module", "-e", script, (DASHBOARD / "identity.js").as_uri()],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, f"node failed:\n{proc.stderr}\n{proc.stdout}")
+
 
 @unittest.skipUnless(shutil.which("node"), "node is not installed")
 class ComputerViewerLayoutAndHelpTest(unittest.TestCase):

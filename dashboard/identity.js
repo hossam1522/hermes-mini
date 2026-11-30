@@ -20,6 +20,53 @@ function resolveAvatarUrl(raw) {
   return raw;
 }
 
+let avatarBlobCache = { source: "", objectUrl: "" };
+
+function clearAvatarBlobCache() {
+  if (avatarBlobCache.objectUrl && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+    try {
+      URL.revokeObjectURL(avatarBlobCache.objectUrl);
+    } catch {}
+  }
+  avatarBlobCache = { source: "", objectUrl: "" };
+}
+
+async function resolveDisplayAvatarUrl(rawUrl, token) {
+  const url = resolveAvatarUrl(rawUrl);
+  if (!url) {
+    clearAvatarBlobCache();
+    return "";
+  }
+  const apiPrefix = `${PREFIX}/api/`;
+  // Cookie-gated installs authenticate <img> natively. Loopback installs require X-Hermes-Session-Token,
+  // which plain <img> tags cannot send, so fetch the versioned avatar with the token and cache its blob URL.
+  if (!token || !url.startsWith(apiPrefix)) {
+    clearAvatarBlobCache();
+    return url;
+  }
+  if (avatarBlobCache.source === url && avatarBlobCache.objectUrl) {
+    return avatarBlobCache.objectUrl;
+  }
+  try {
+    const res = await fetch(url, {
+      credentials: "include",
+      headers: { "X-Hermes-Session-Token": token },
+    });
+    if (!res.ok) {
+      clearAvatarBlobCache();
+      return "";
+    }
+    const blob = await res.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    clearAvatarBlobCache();
+    avatarBlobCache = { source: url, objectUrl };
+    return objectUrl;
+  } catch {
+    clearAvatarBlobCache();
+    return "";
+  }
+}
+
 const state = {
   identity: {
     name: "Hermes",
@@ -137,12 +184,14 @@ function applyCapabilities() {
 
 export async function loadStatus() {
   try {
+    const token = window.__hermesMiniSessionToken ? await window.__hermesMiniSessionToken() : "";
     const data = await apiJson("/status", { cache: "no-store" });
     if (data && typeof data === "object") {
+      const avatarUrl = await resolveDisplayAvatarUrl(data.avatar_url, token);
       state.identity = {
         name: typeof data.name === "string" && data.name ? data.name : "Hermes",
         name_source: data.name_source || "default",
-        avatar_url: resolveAvatarUrl(data.avatar_url),
+        avatar_url: avatarUrl,
         home_label: data.home_label || data.name || "Hermes",
         onboarding_complete: data.onboarding_complete === true,
         has_custom_avatar: data.has_custom_avatar === true,
