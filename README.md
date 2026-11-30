@@ -310,7 +310,7 @@ there is no reply to show.
 
 | Feature | Needs | Without it |
 |---|---|---|
-| Dictation | An STT provider configured in Hermes; a browser that can record. | The microphone is hidden. The `/dictate` route also answers with a clear message. |
+| Dictation | An STT provider configured in Hermes; a browser that can record. | The microphone is hidden when STT is disabled; recordings post to Hermes' `/api/audio/transcribe` route, which returns a clear message if no provider is configured. |
 | Notifications | `cryptography` and `httpx` importable by Hermes, a browser with Push, and your click on the bell. | The bell is hidden. Chat is unaffected. |
 | Computer | Hermes' Bot Desktop supported and installed on this host (`tools.bot_desktop`). | The computer button is hidden. Chat and to-dos still work. |
 | Live narration | A Hermes auxiliary model (Hermes' `title_generation` inheritance). | The narration line is simply absent. |
@@ -482,7 +482,7 @@ not set up, the button is hidden; when it is, **Start Screen** asks Hermes to st
 Tested here against the real Hermes runtime: the plugin loads through Hermes' discovery and
 `register(ctx)`; the manifest passes `hermes plugins doctor` and `hermes plugins validate`; the app
 routes the suite exercises; settings/identity/avatar validation; push key opt-in and endpoint gating;
-dictation delegation to Hermes' provider with a mocked provider; the app-chat scoping and the
+dictation delegation to Hermes' built-in `/api/audio/transcribe` route; the app-chat scoping and the
 self-edit guard; scheduled-job target resolution across ids, names, archived chats and missing
 chats; search across chat titles and message text (against a mock state.db, with and without
 message_fts, compaction included); the browser module graph and service-worker asset list.
