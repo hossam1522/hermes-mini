@@ -6817,6 +6817,48 @@ function dictationFailure(result) {
   }
 }
 
+function mapDictationError(detail, status) {
+  const lowered = String(detail || "").toLowerCase();
+  if (status === 413 || lowered.includes("too large") || lowered.includes("size")) return "too_large";
+  if (lowered.includes("no stt provider") || lowered.includes("no provider")
+      || lowered.includes("not configured") || lowered.includes("disabled")) return "no_provider";
+  if (status === 429 || lowered.includes("rate limit") || lowered.includes("429") || lowered.includes("quota")) {
+    return "rate_limit";
+  }
+  if (status === 403 || lowered.includes("api key") || lowered.includes("unauthor")
+      || lowered.includes("credential") || lowered.includes("401") || lowered.includes("403")) return "auth";
+  if (status === 408 || status === 504 || lowered.includes("timed out") || lowered.includes("timeout")) return "timeout";
+  return "error";
+}
+
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(reader.error || new Error("Could not read recording"));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function transcribeAudioBlob(blob) {
+  const mimeType = (blob.type || "audio/webm").split(";")[0].trim() || "audio/webm";
+  const dataUrl = await blobToDataUrl(blob);
+  try {
+    const res = await api("/api/audio/transcribe", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ data_url: dataUrl, mime_type: mimeType }),
+    });
+    if (!res || res.ok === false) {
+      return { ok: false, code: mapDictationError(res?.error || res?.detail, 0) };
+    }
+    return { ok: true, text: String(res.transcript ?? res.text ?? "").trim() };
+  } catch (err) {
+    if (err instanceof AuthRedirect) throw err;
+    return { ok: false, code: mapDictationError(err?.detail || err?.message, err?.status) };
+  }
+}
+
 async function startDictation() {
   if (!isDictationSupported()) {
     showPersistentToast("This browser doesn’t support dictation.");
@@ -6899,11 +6941,7 @@ async function startDictation() {
     dictationSendAfter = false;
 
     try {
-      const res = await api("/api/plugins/hermes-mini/dictate", {
-        method: "POST",
-        headers: { "Content-Type": blob.type || "audio/webm" },
-        body: blob,
-      });
+      const res = await transcribeAudioBlob(blob);
       state.transcribing = false;
       syncDictationUi();
 
@@ -7001,7 +7039,7 @@ function cancelDictation(silent = false) {
 // ---------- Dictation in a question card ----------
 // The card's answer box is one field like the composer's: the text box with the mic inside at its right end. A tap
 // records: the text steps aside for the composer's recording strip (live bars, a one-minute countdown that turns amber
-// then red, and a cancel x) and the mic becomes Stop. Stop transcribes through the same /dictate route and puts the
+// then red, and a cancel x) and the mic becomes Stop. Stop transcribes through /api/audio/transcribe and puts the
 // text in at the caret, ready to edit; Send while recording stops, transcribes and sends, like the composer. Shown on
 // the composer mic's terms; one recording at a time across the card and the composer; a card that moves on drops it.
 let cardDictation = null; // the live session: see startCardDictation
@@ -7229,11 +7267,7 @@ async function finishCardDictation(session, mimeType) {
   syncCardMic(ui, "transcribing");
   let sendNow = false;
   try {
-    const res = await api("/api/plugins/hermes-mini/dictate", {
-      method: "POST",
-      headers: { "Content-Type": blob.type || "audio/webm" },
-      body: blob,
-    });
+    const res = await transcribeAudioBlob(blob);
     if (!res || res.ok === false) {
       if (ui.input.isConnected) showPersistentToast(dictationFailure(res));
     } else {
@@ -7279,7 +7313,7 @@ document.addEventListener("keydown", (event) => {
 if (els.micBtn) {
   // Hide only on a definite no: this browser cannot record. The server-side probe decides the other half
   // (no configured speech-to-text provider) via identity.js loadStatus(), which runs at boot; the
-  // /dictate route stays the real gate either way.
+  // /api/audio/transcribe stays the real gate either way.
   if (!isDictationSupported()) {
     els.micBtn.hidden = true;
   } else {

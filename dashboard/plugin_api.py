@@ -3902,110 +3902,29 @@ async def push_set_mute(request: Request):
         return JSONResponse({"detail": "could not update mute state"}, status_code=500)
 
 
-# ---------- speech dictation (Hermes' configured STT provider) ----------
-# The browser records audio and posts it here; this route writes the upload to a private temp file and
-# hands it to Hermes' own transcription pipeline (``tools.transcription_tools.transcribe_audio``), so
-# whichever STT adapter the user configured — local whisper, a command provider, Groq, OpenAI, Mistral,
-# xAI, ElevenLabs, DeepInfra or a plugin provider — is the one that runs. No provider URL or provider
-# credential is read or copied here, and a plugin/command provider is reached through the same
-# documented dispatch. When no provider is configured the route says so and the microphone is hidden.
-MAX_DICTATE_AUDIO_BYTES = 10 * 1024 * 1024
-_ALLOWED_AUDIO_SUFFIXES = {
-    "audio/webm": ".webm",
-    "audio/ogg": ".ogg",
-    "audio/mp4": ".m4a",
-    "audio/x-m4a": ".m4a",
-    "audio/mpeg": ".mp3",
-    "audio/wav": ".wav",
-    "audio/x-wav": ".wav",
-    "audio/aac": ".aac",
-    "audio/flac": ".flac",
-    "audio/x-flac": ".flac",
-}
-
-
-def _audio_suffix(content_type: str) -> str:
-    ct = (content_type or "").split(";")[0].strip().lower()
-    return _ALLOWED_AUDIO_SUFFIXES.get(ct, ".webm")
-
-
+# ---------- speech dictation (delegated to Hermes' built-in /api/audio/transcribe) ----------
+# The browser posts recorded audio directly to Hermes' own authenticated ``/api/audio/transcribe``
+# route, so this plugin never imports Hermes' private transcription modules or reads STT credentials.
 def _dictation_unavailable_reason() -> str | None:
-    """None when Hermes has a usable STT provider; else a short, non-technical reason.
+    """None when Hermes dictation can be offered; else a short, non-technical reason.
 
-    Uses the documented resolution path: ``_get_provider`` on the loaded ``stt`` config reports
-    ``"none"`` when nothing is configured and never reports a provider it cannot use. This probe is
-    passive: it installs nothing and makes no network call.
+    Passive check over ``config.yaml`` only: hides the mic when STT is explicitly disabled or set to
+    ``"none"``, and makes no imports or network calls. Hermes' ``/api/audio/transcribe`` route owns
+    provider resolution and transcription.
     """
     try:
-        from tools.transcription_tools import _get_provider, _load_stt_config
-
-        if _get_provider(_load_stt_config() or {}) == "none":
-            return "No speech-to-text provider is configured yet."
+        cfg = core.vanilla_config()
+        stt = cfg.get("stt") if isinstance(cfg, dict) else None
+        if isinstance(stt, dict):
+            if stt.get("enabled") is False:
+                return "Speech-to-text is disabled in Hermes."
+            provider = str(stt.get("provider") or "").strip().lower()
+            if provider == "none":
+                return "No speech-to-text provider is configured yet."
         return None
-    except Exception as exc:  # noqa: BLE001 - an unavailable helper means "no dictation", not a crash
-        log.info("dictation: provider probe unavailable: %s", exc)
+    except Exception as exc:  # noqa: BLE001 - a config read error means "no dictation", not a crash
+        log.info("dictation: config probe unavailable: %s", exc)
         return "Speech-to-text is not available in this Hermes install."
-
-
-def _transcribe_sync(path: str) -> dict[str, Any]:
-    """Transcribe one upload through Hermes' configured provider, mapping errors to friendly codes."""
-    from tools.transcription_tools import transcribe_audio
-
-    result = transcribe_audio(path, source="hermes-mini")
-    if result.get("success"):
-        return {"ok": True, "text": str(result.get("transcript") or "").strip()}
-    error = str(result.get("error") or "Could not transcribe the recording.")
-    lowered = error.lower()
-    if "no stt provider" in lowered or "no provider" in lowered:
-        code = "no_provider"
-        message = "No speech-to-text provider is configured yet."
-    elif "rate limit" in lowered or "429" in lowered or "quota" in lowered:
-        code = "rate_limit"
-        message = "The speech service is busy. Try again in a moment."
-    elif "api key" in lowered or "unauthor" in lowered or "credential" in lowered or "401" in lowered or "403" in lowered:
-        code = "auth"
-        message = "The speech service rejected its credentials. Check the STT provider setup in Hermes."
-    elif "too large" in lowered or "size" in lowered:
-        code = "too_large"
-        message = "That recording is too large."
-    elif "timed out" in lowered or "timeout" in lowered:
-        code = "timeout"
-        message = "Transcription timed out — please try again."
-    else:
-        code = "error"
-        message = "Could not transcribe the recording."
-    log.warning("dictation failed (%s): %s", code, error[:300])
-    return {"ok": False, "code": code, "error": message}
-
-
-@router.post("/dictate")
-async def dictate(request: Request):
-    """Transcribe one recorded clip with the provider Hermes is configured to use."""
-    temp_path = ""
-    try:
-        body = await _read_capped(request, MAX_DICTATE_AUDIO_BYTES + 1)
-        if body is None:
-            return JSONResponse({"ok": False, "code": "too_large", "error": "That recording is too large."})
-        if not body or len(body) < 100:
-            return JSONResponse({"ok": True, "text": ""})
-        content_type = (request.headers.get("content-type") or "audio/webm").split(";")[0].strip().lower()
-        if not content_type.startswith("audio/"):
-            return JSONResponse({"ok": False, "code": "bad_type", "error": "That upload is not audio."},
-                                status_code=415)
-        fd, temp_path = tempfile.mkstemp(prefix="hermes-mini-dictate-", suffix=_audio_suffix(content_type))
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(body)
-        result = await asyncio.to_thread(_transcribe_sync, temp_path)
-        return JSONResponse(result)
-    except Exception as exc:  # noqa: BLE001 - dictation must never take the page down
-        log.warning("dictation endpoint failed: %s", exc)
-        return JSONResponse({"ok": False, "code": "error", "error": "Dictation failed."})
-    finally:
-        if temp_path:
-            try:
-                os.unlink(temp_path)
-            except OSError:
-                pass
 
 
 # ---------------------------------------------------------------------------

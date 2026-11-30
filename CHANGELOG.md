@@ -22,6 +22,7 @@ All notable changes to this project are documented here. The format follows
 - Skills mentioned mid-sentence render as inline bolt pills right at that word (ignoring URLs and file paths), and inserting any skill or scheduled-task pill always leaves a clean space before the caret.
 - Bookmarking a reply animates lifting the bookmark into the top-right Tools icon with a filled bookmarked state on a named stacking layer.
 - User message bubbles use a plain solid fill instead of a gradient.
+- Dictation posts recorded audio directly to Hermes' built-in `/api/audio/transcribe` endpoint instead of importing private `tools.transcription_tools` internals, removing the plugin's `/dictate` wrapper route (resolves #2).
 
 ### Fixed
 

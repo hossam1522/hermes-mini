@@ -1026,7 +1026,7 @@ class ClarifyDictationTest(unittest.TestCase):
         composer = self.app.split("async function startDictation(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("if (cardDictation) return;", composer)
         finish = self.app.split("async function finishCardDictation(", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn('api("/api/plugins/hermes-mini/dictate"', finish)
+        self.assertIn("transcribeAudioBlob(blob)", finish)
         self.assertIn("dictationInsert(before, text, after)", finish)
 
 

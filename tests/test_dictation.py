@@ -1,21 +1,17 @@
-"""Dictation delegates to Hermes' configured speech-to-text provider.
+"""Dictation delegates to Hermes' built-in ``/api/audio/transcribe`` route.
 
-Nothing here talks to a speech service. The route is checked to (a) call Hermes' own
-``transcribe_audio`` with the uploaded file, (b) never read a provider URL or provider key of its
-own, and (c) map the provider's error envelope to the app's friendly codes. The provider probe is
-also checked to be passive (it installs nothing and makes no call).
+Nothing here talks to a speech service. The plugin must never import Hermes' private
+``tools.transcription_tools`` module or read provider URLs/credentials of its own; the browser
+posts recordings directly to Hermes' own authenticated ``/api/audio/transcribe`` endpoint and maps
+HTTP/provider errors to friendly messages. The config probe is checked to be passive.
 """
 
 from __future__ import annotations
 
-import inspect
 import unittest
 from unittest import mock
 
-from tests.support import DASHBOARD, DisposableHome, ensure_hermes_on_path, load_module
-from tests import images
-
-HAVE_HERMES = ensure_hermes_on_path()
+from tests.support import DASHBOARD, DisposableHome, load_module
 
 try:
     import fastapi  # noqa: F401
@@ -30,6 +26,7 @@ class DictationSourceTest(unittest.TestCase):
 
     def setUp(self):
         self.source = (DASHBOARD / "plugin_api.py").read_text(encoding="utf-8")
+        self.app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
 
     def test_no_hard_coded_provider_url_or_key_lookup(self):
         for needle in ("api.groq.com", "GROQ_API_KEY", "GROQ_TRANSCRIPTIONS_URL", "whisper-large-v3",
@@ -39,59 +36,42 @@ class DictationSourceTest(unittest.TestCase):
         self.assertNotIn('".env"', self.source)
         self.assertNotIn("ENV_FILE_PATH", self.source)
 
-    def test_route_uses_hermes_transcription(self):
-        self.assertIn("from tools.transcription_tools import transcribe_audio", self.source)
-        self.assertIn('transcribe_audio(path, source="hermes-mini")', self.source)
+    def test_plugin_has_no_private_transcription_imports_or_dictate_route(self):
+        self.assertNotIn("transcription_tools", self.source)
+        self.assertNotIn('@router.post("/dictate")', self.source)
 
-    def test_provider_probe_is_hermes_own_resolution(self):
-        self.assertIn("from tools.transcription_tools import _get_provider, _load_stt_config", self.source)
+    def test_frontend_delegates_dictation_to_hermes_audio_transcribe(self):
+        helper = self.app.split("async function transcribeAudioBlob(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn('api("/api/audio/transcribe"', helper)
+        self.assertIn("data_url: dataUrl", helper)
+        self.assertIn("mime_type: mimeType", helper)
+        self.assertIn("res.transcript", helper)
+        self.assertNotIn("/api/plugins/hermes-mini/dictate", self.app)
+        composer = self.app.split("async function startDictation(", 1)[1].split("\n}\n", 1)[0]
+        card = self.app.split("async function finishCardDictation(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("transcribeAudioBlob(blob)", composer)
+        self.assertIn("transcribeAudioBlob(blob)", card)
 
-    def test_upload_never_trusts_the_client_filename(self):
-        self.assertIn("tempfile.mkstemp(", self.source)
-        self.assertIn("_ALLOWED_AUDIO_SUFFIXES", self.source)
+    def test_frontend_maps_provider_errors_to_friendly_codes(self):
+        mapper = self.app.split("function mapDictationError(", 1)[1].split("\n}\n", 1)[0]
+        for code in ("too_large", "no_provider", "rate_limit", "auth", "timeout"):
+            self.assertIn(f'"{code}"', mapper)
 
 
 @unittest.skipUnless(HAVE_FASTAPI, "FastAPI is not installed in this environment")
-@unittest.skipUnless(HAVE_HERMES, "the Hermes source tree is not available for the real STT signature")
-class DictationRouteTest(DisposableHome):
+class DictationConfigProbeTest(DisposableHome):
     def setUp(self):
         super().setUp()
         self.api = load_module("hermes_dashboard_plugin_hermes-mini", DASHBOARD / "plugin_api.py")
 
-    def test_transcribe_sync_returns_the_provider_text(self):
-        with mock.patch("tools.transcription_tools.transcribe_audio",
-                        return_value={"success": True, "transcript": "hello world", "provider": "local"}) as call:
-            result = self.api._transcribe_sync("/tmp/some-upload.webm")
-        self.assertEqual(result, {"ok": True, "text": "hello world"})
-        call.assert_called_once()
-        # The real signature: (file_path, model=None, source=None). A plugin may not invent one.
-        args, kwargs = call.call_args
-        self.assertEqual(args[0], "/tmp/some-upload.webm")
-        self.assertEqual(kwargs.get("source"), "hermes-mini")
-        signature = inspect.signature(__import__("tools.transcription_tools", fromlist=["transcribe_audio"]).transcribe_audio)
-        self.assertEqual(list(signature.parameters)[:3], ["file_path", "model", "source"])
-
-    def test_provider_error_codes_map_to_friendly_messages(self):
-        cases = {
-            "No STT provider available. Install faster-whisper": "no_provider",
-            "HTTP 429 rate limit": "rate_limit",
-            "API key was rejected": "auth",
-            "Recording is too large": "too_large",
-            "Request timed out": "timeout",
-            "something odd": "error",
-        }
-        for provider_error, expected in cases.items():
-            with mock.patch("tools.transcription_tools.transcribe_audio",
-                            return_value={"success": False, "error": provider_error}):
-                result = self.api._transcribe_sync("/tmp/x.webm")
-            self.assertFalse(result["ok"])
-            self.assertEqual(result["code"], expected, provider_error)
-            self.assertTrue(result["error"])
-
-    def test_unavailable_reason_comes_from_hermes_resolution(self):
-        with mock.patch("tools.transcription_tools._get_provider", return_value="none"):
+    def test_unavailable_reason_reads_stt_config_passively(self):
+        with mock.patch.object(self.api.core, "vanilla_config", return_value={"stt": {"enabled": False}}):
             self.assertIsNotNone(self.api._dictation_unavailable_reason())
-        with mock.patch("tools.transcription_tools._get_provider", return_value="local"):
+        with mock.patch.object(self.api.core, "vanilla_config", return_value={"stt": {"provider": "none"}}):
+            self.assertIsNotNone(self.api._dictation_unavailable_reason())
+        with mock.patch.object(self.api.core, "vanilla_config", return_value={"stt": {"enabled": True, "provider": "local"}}):
+            self.assertIsNone(self.api._dictation_unavailable_reason())
+        with mock.patch.object(self.api.core, "vanilla_config", return_value={}):
             self.assertIsNone(self.api._dictation_unavailable_reason())
 
 
