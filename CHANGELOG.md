@@ -36,6 +36,10 @@ All notable changes to this project are documented here. The format follows
   - Added an optional `stop_reason` (`"user"`, `"interrupted"`, or `"error"`) to persisted activity trees so orphaned turns reconciled on the server or aborted/cancelled server completions without user input render as **Interrupted** with *"Response interrupted (connection or process restarted)"* instead of falsely saying **Stopped** / *"You stopped this response"*, while persisted `failed_turn` closures record `"error"` and legacy records remain compatible.
   - Preserved live activity traces across backgrounding and reconnects: newly created `running` trees persist immediately with a provisional request title before narration steps arrive, `seedInflight()` adopts `inflight.turn_id` and `message.start` adopts a missing `turn_id` without abandoning a restored active tree, `restoreLiveTree()` and `onVisibilityChange()` rearm the heartbeat poll timer, and aborted/failed `/narrate` requests while hidden keep `dirty = true` for retry on return.
   - `session.replay_gap` now resynchronizes active sessions through `session.resume` / `attachThread()` before repainting without prematurely calling `finishTurn()`, preserving in-flight turns and restored activity traces (falling back to `loadHistory()` for read-only chats).
+- Backend API, persistence, and Web Push (`dashboard/plugin_api.py`, `push_store.py`):
+  - Fixed the duplicate `"muted"` dictionary key in `POST /api/plugins/hermes-mini/push/mute` so responses return both boolean `"is_muted"` and the `"muted"` session list.
+  - Replaced fixed `.json.tmp` writes across `pin-order`, `seen`, `inbox-read`, `todos`, `bookmarks`, and `activity` with a shared `_atomic_json()` helper (`tempfile.mkstemp`, mode `0600`, file/directory `fsync`, and `os.replace`).
+  - Cached subscription and mute file paths alongside `_subs` and `_muted` in `push_store.py` so `HERMES_HOME` profile switches reload state instead of leaking across profiles, and reused a single thread-local `httpx.Client(timeout=10.0)` inside `_drain()` (closed on thread shutdown).
 
 ## [0.4.0] — 2026-11-27
 

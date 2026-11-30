@@ -44,6 +44,46 @@ log = logging.getLogger(__name__)
 router = APIRouter()
 
 
+def _fsync_dir(directory: Path) -> None:
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
+def _atomic_json(path: Path, data: Any) -> None:
+    """Write ``data`` as JSON atomically with mode 0600 and file/directory fsync."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    closed = False
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            closed = True
+            handle.write(json.dumps(data))
+            handle.flush()
+            os.fchmod(handle.fileno(), 0o600)
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if not closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    _fsync_dir(path.parent)
+
+
 # ---------------------------------------------------------------------------
 # Shared plugin modules
 # ---------------------------------------------------------------------------
@@ -489,11 +529,7 @@ async def put_pin_order(request: Request):
     clean = list(dict.fromkeys(order))[:MAX_PINNED_IDS]
     try:
         with _PIN_LOCK:
-            path = _pin_order_path()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps({"order": clean}), encoding="utf-8")
-            tmp.replace(path)
+            _atomic_json(_pin_order_path(), {"order": clean})
     except Exception as exc:  # noqa: BLE001
         log.warning("pin order save failed: %s", exc)
         return JSONResponse({"detail": "could not save the order"}, status_code=500)
@@ -616,11 +652,7 @@ def _read_seen() -> dict[str, Any] | None:
 
 
 def _write_seen(data: dict[str, Any]) -> None:
-    path = _seen_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data), encoding="utf-8")
-    tmp.replace(path)
+    _atomic_json(_seen_path(), data)
 
 
 @router.get("/seen")
@@ -1257,11 +1289,7 @@ def _read_inbox_state() -> dict[str, Any]:
 
 
 def _write_inbox_state(data: dict[str, Any]) -> None:
-    path = _inbox_read_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data), encoding="utf-8")
-    tmp.replace(path)
+    _atomic_json(_inbox_read_path(), data)
 
 
 def _prune_inbox_state(conn: sqlite3.Connection, data: dict[str, Any]) -> None:
@@ -1701,11 +1729,7 @@ def _read_todos() -> list[dict[str, Any]]:
 
 
 def _write_todos(items: list[dict[str, Any]]) -> None:
-    path = _todos_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps({"items": items}), encoding="utf-8")
-    tmp.replace(path)
+    _atomic_json(_todos_path(), {"items": items})
 
 
 def _todo_text(value: Any) -> str | None:
@@ -1995,11 +2019,7 @@ def _read_bookmarks() -> list[dict[str, Any]]:
 
 
 def _write_bookmarks(items: list[dict[str, Any]]) -> None:
-    path = _bookmarks_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps({"items": items}), encoding="utf-8")
-    tmp.replace(path)
+    _atomic_json(_bookmarks_path(), {"items": items})
 
 
 def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -2761,11 +2781,7 @@ def _read_activity() -> dict[str, list[dict[str, Any]]]:
 
 
 def _write_activity(sessions: dict[str, list[dict[str, Any]]]) -> None:
-    path = _activity_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps({"version": 1, "sessions": sessions}), encoding="utf-8")
-    tmp.replace(path)
+    _atomic_json(_activity_path(), {"version": 1, "sessions": sessions})
 
 
 def _delete_session_activity(session_id: str) -> None:
@@ -3921,7 +3937,7 @@ async def push_set_mute(request: Request):
     try:
         store = _push_store()
         muted_list = store.set_muted(session_id, muted)
-        return JSONResponse({"ok": True, "session_id": session_id, "muted": muted, "muted": muted_list})
+        return JSONResponse({"ok": True, "session_id": session_id, "is_muted": muted, "muted": muted_list})
     except Exception as exc:  # noqa: BLE001
         log.warning("push set mute failed: %s", exc)
         return JSONResponse({"detail": "could not update mute state"}, status_code=500)
