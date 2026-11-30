@@ -389,6 +389,103 @@ class MergedJobRowsTest(InboxDbCase):
         self.assertEqual(self.client.get("/api/plugins/hermes-mini/merged-jobs").status_code, 400)
         self.assertEqual(self.client.get("/api/plugins/hermes-mini/merged-jobs?session=nope").json(), {"rows": {}})
 
+    @staticmethod
+    def _counting_conn(conn):
+        class _CountingConn:
+            def __init__(self, inner):
+                self._inner = inner
+                self.statements = []
+
+            def execute(self, sql, *args, **kwargs):
+                self.statements.append(sql)
+                return self._inner.execute(sql, *args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        return _CountingConn(conn)
+
+    def _populate_folds(self, conn, session_id, fold_count, start_id=100, *, start_idx=0, active_copy_uid=None):
+        row_id = start_id
+        expected_ids = []
+        active_copy_ids = []
+        for offset in range(fold_count):
+            idx = start_idx + offset
+            j_uid = f"{session_id}-j-{idx}"
+            u_uid = f"{session_id}-u-{idx}"
+            ts = 1_800_000_000.0 + row_id
+            job_id = row_id
+            user_id = row_id + 1
+            fold_id = row_id + 2
+            row_id += 3
+            conn.execute(
+                "INSERT INTO messages VALUES (?, ?, 'user', ?, 'job_delivery', NULL, ?, NULL, NULL, 0, 0, ?, NULL)",
+                (job_id, session_id, f"{self.JOB}Job {idx}", ts, j_uid),
+            )
+            conn.execute(
+                "INSERT INTO messages VALUES (?, ?, 'user', 'ok', NULL, NULL, ?, NULL, NULL, 0, 0, ?, NULL)",
+                (user_id, session_id, ts + 1, u_uid),
+            )
+            conn.execute(
+                "INSERT INTO messages VALUES (?, ?, 'user', ?, NULL, NULL, ?, NULL, NULL, 1, 0, ?, ?)",
+                (fold_id, session_id, f"{self.JOB}Job {idx}\n\nok", ts, j_uid, json.dumps([u_uid])),
+            )
+            if active_copy_uid == j_uid:
+                copy_id = row_id
+                row_id += 1
+                conn.execute(
+                    "INSERT INTO messages VALUES (?, ?, 'user', ?, 'job_delivery', NULL, ?, NULL, NULL, 1, 0, ?, NULL)",
+                    (copy_id, session_id, f"{self.JOB}Job {idx}", ts + 2, j_uid),
+                )
+                active_copy_ids.append(copy_id)
+            else:
+                expected_ids.append(job_id)
+        conn.commit()
+        return expected_ids, row_id, active_copy_ids
+
+    def test_merged_job_ids_groups_by_session_so_queries_stay_constant(self):
+        conn = self._merged_db()
+        conn.row_factory = sqlite3.Row
+        # Reset messages so we control exact fold count in one session.
+        conn.execute("DELETE FROM messages")
+        expected_2, next_id, _ = self._populate_folds(conn, "chat", 2, start_id=10, start_idx=0)
+        wrapped = self._counting_conn(conn)
+
+        self.assertEqual(self.api._merged_job_ids(wrapped, ["chat"]), sorted(expected_2))
+        merged_count_2 = len(wrapped.statements)
+        wrapped.statements.clear()
+        self.api._candidate_rows(wrapped, ["chat"])
+        candidate_count_2 = len(wrapped.statements)
+
+        extra, _, _ = self._populate_folds(conn, "chat", 15, start_id=next_id, start_idx=2)
+        expected_17 = sorted(expected_2 + extra)
+        wrapped.statements.clear()
+        self.assertEqual(self.api._merged_job_ids(wrapped, ["chat"]), expected_17)
+        merged_count_17 = len(wrapped.statements)
+        wrapped.statements.clear()
+        self.api._candidate_rows(wrapped, ["chat"])
+        candidate_count_17 = len(wrapped.statements)
+
+        self.assertEqual(merged_count_17, merged_count_2)
+        self.assertEqual(candidate_count_17, candidate_count_2)
+
+    def test_merged_job_ids_two_sessions_one_query_per_session(self):
+        conn = self._merged_db()
+        conn.row_factory = sqlite3.Row
+        conn.execute("DELETE FROM messages")
+        conn.execute("INSERT INTO sessions VALUES ('chat-2', 'Alerts', 0)")
+        self.client.post("/api/plugins/hermes-mini/app-chats", json={"id": "chat-2"})
+
+        expected_a, next_id, _ = self._populate_folds(conn, "chat", 3, start_id=10)
+        expected_b, _, copy_ids = self._populate_folds(conn, "chat-2", 4, start_id=next_id, active_copy_uid="chat-2-j-1")
+        wrapped = self._counting_conn(conn)
+
+        got = self.api._merged_job_ids(wrapped, ["chat", "chat-2"])
+        self.assertEqual(got, sorted(expected_a + expected_b))
+        job_queries = [sql for sql in wrapped.statements if "display_kind = 'job_delivery'" in sql]
+        self.assertEqual(len(job_queries), 2)
+        self.assertEqual(sorted(item["id"] for item in self.feed()), sorted(expected_a + expected_b + copy_ids))
+
 
 class InboxManualUnreadTest(InboxDbCase):
     """Mark unread by hand: wins over every other read rule and holds until marked read by hand or Mark all."""
@@ -669,6 +766,66 @@ class IdentityRoutesTest(RouteTestCase):
                      "/api/plugins/hermes-mini/avatar/does-not-exist.png"):
             self.assertIn(self.client.get(path).status_code, (404, 400))
 
+    def test_status_uses_versioned_hermes_avatar_url_without_base64(self):
+        assets = self.home / "assets"
+        assets.mkdir(parents=True, exist_ok=True)
+        (assets / "avatar.png").write_bytes(images.png(32, 32))
+
+        for path in ("/api/plugins/hermes-mini/status", "/api/plugins/hermes-mini/identity"):
+            response = self.client.get(path)
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn("base64", response.text)
+            self.assertNotIn("data:image", response.text)
+            url = response.json()["avatar_url"]
+            self.assertRegex(url, r"^/api/plugins/hermes-mini/avatar\?v=[0-9a-f]{12}$")
+
+    def test_hermes_avatar_endpoint_returns_etag_cache_control_and_304(self):
+        assets = self.home / "assets"
+        assets.mkdir(parents=True, exist_ok=True)
+        png_a = images.png(32, 32)
+        (assets / "avatar.png").write_bytes(png_a)
+
+        status_a = self.client.get("/api/plugins/hermes-mini/status").json()
+        url_a = status_a["avatar_url"]
+        first = self.client.get(url_a)
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.headers["content-type"], "image/png")
+        self.assertEqual(first.content, png_a)
+        etag_a = first.headers.get("etag")
+        self.assertTrue(etag_a)
+        cache_control = first.headers.get("cache-control", "")
+        self.assertIn("private", cache_control)
+        self.assertIn("max-age=", cache_control)
+
+        not_modified = self.client.get(url_a, headers={"If-None-Match": etag_a})
+        self.assertEqual(not_modified.status_code, 304)
+        self.assertEqual(not_modified.content, b"")
+        self.assertEqual(not_modified.headers.get("etag"), etag_a)
+
+        weak_match = self.client.get(url_a, headers={"If-None-Match": f"W/{etag_a}"})
+        self.assertEqual(weak_match.status_code, 304)
+
+        stale = self.client.get(url_a, headers={"If-None-Match": '"different-tag"'})
+        self.assertEqual(stale.status_code, 200)
+        self.assertEqual(stale.content, png_a)
+
+        png_b = images.png(48, 48)
+        (assets / "avatar.png").write_bytes(png_b)
+        status_b = self.client.get("/api/plugins/hermes-mini/status").json()
+        url_b = status_b["avatar_url"]
+        self.assertNotEqual(url_b, url_a)
+        updated = self.client.get(url_b, headers={"If-None-Match": etag_a})
+        self.assertEqual(updated.status_code, 200)
+        self.assertEqual(updated.content, png_b)
+        self.assertNotEqual(updated.headers.get("etag"), etag_a)
+
+    def test_hermes_avatar_endpoint_returns_404_when_missing(self):
+        status = self.client.get("/api/plugins/hermes-mini/status")
+        self.assertEqual(status.status_code, 200)
+        self.assertEqual(status.json()["avatar_url"], "")
+        missing = self.client.get("/api/plugins/hermes-mini/avatar")
+        self.assertEqual(missing.status_code, 404)
+
 
 class IdentityValidationTest(RouteTestCase):
     def test_svg_upload_is_refused_by_content(self):
@@ -875,6 +1032,34 @@ class AppChatsHomeRoutesTest(RouteTestCase):
             ],
         )
         self.assertEqual(set(self.api._scope_titles(conn)), {"home"})
+
+    def test_scope_titles_filters_in_sql_by_ids_and_archived(self):
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.row_factory = sqlite3.Row
+        conn.execute("CREATE TABLE sessions (id TEXT, title TEXT, archived INTEGER)")
+        conn.executemany(
+            "INSERT INTO sessions VALUES (?, ?, ?)",
+            [
+                ("home", "Home", None),
+                ("side", "Side", 0),
+                ("arch-app", "Archived App", 1),
+                ("foreign", "Foreign", 0),
+                ("arch-foreign", "Archived Foreign", 1),
+            ],
+        )
+        wrapped = MergedJobRowsTest._counting_conn(conn)
+        self.assertEqual(self.api._scope_titles(wrapped), {})
+        self.assertEqual(wrapped.statements, [])
+
+        self.client.post("/api/plugins/hermes-mini/app-chats", json={"id": "home", "home": True})
+        self.client.post("/api/plugins/hermes-mini/app-chats", json={"id": "side"})
+        self.client.post("/api/plugins/hermes-mini/app-chats", json={"id": "arch-app"})
+
+        self.assertEqual(self.api._scope_titles(wrapped), {"home": "Home", "side": "Side"})
+        self.assertEqual(len(wrapped.statements), 1)
+        self.assertIn("WHERE id IN (", wrapped.statements[0])
+        self.assertIn("COALESCE(archived, 0) = 0", wrapped.statements[0])
 
 
 class HomeTargetSeedTest(RouteTestCase):

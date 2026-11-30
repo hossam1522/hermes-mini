@@ -18,6 +18,7 @@ It must never break the chat: narration failures answer ``{"line": null}`` and l
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import logging
@@ -773,13 +774,18 @@ def _scope_titles(conn: sqlite3.Connection) -> dict[str, str]:
     """
     registered = _app_chat_ids()
     home = _home_id()
+    wanted = sorted(registered | ({home} if home else set()))
+    if not wanted:
+        return {}
     titles: dict[str, str] = {}
-    for row in conn.execute("SELECT id, title, archived FROM sessions"):
-        if row["archived"]:
-            continue
-        title = str(row["title"] or "")
-        if row["id"] in registered or (home and row["id"] == home):
-            titles[str(row["id"])] = title
+    for start in range(0, len(wanted), 500):
+        chunk = wanted[start:start + 500]
+        marks = ",".join("?" for _ in chunk)
+        for row in conn.execute(
+            f"SELECT id, title FROM sessions WHERE id IN ({marks}) AND COALESCE(archived, 0) = 0",
+            chunk,
+        ):
+            titles[str(row["id"])] = str(row["title"] or "")
     return titles
 
 
@@ -985,19 +991,26 @@ def _constituent_rows(conn: sqlite3.Connection, session_id: str, uids: list[str]
 
 def _merged_job_ids(conn: sqlite3.Connection, session_ids: list[str]) -> list[int]:
     """Ids of job results that live on only inside a folded row: the Inbox lists these originals."""
-    ids: list[int] = []
+    by_session: dict[str, set[str]] = {}
     for survivor, uids in _merged_survivors(conn, session_ids):
-        marks = ",".join("?" for _ in uids)
-        jobs = conn.execute(
-            f"SELECT id, message_uid, active, compacted FROM messages WHERE session_id = ? AND message_uid IN ({marks})"
-            " AND role = 'user' AND display_kind = 'job_delivery' ORDER BY id ASC",
-            [survivor["session_id"], *uids]).fetchall()
-        shown = {row["message_uid"] for row in jobs if row["active"] or row["compacted"]}  # already in the feed
-        first: dict[str, int] = {}
-        for row in jobs:
-            first.setdefault(row["message_uid"], int(row["id"]))
-        ids.extend(row_id for uid, row_id in first.items() if uid not in shown)
-    return sorted(set(ids))
+        by_session.setdefault(str(survivor["session_id"]), set()).update(uids)
+    ids: set[int] = set()
+    for session_id, uid_set in by_session.items():
+        uids = sorted(uid_set)
+        for start in range(0, len(uids), 500):
+            chunk = uids[start:start + 500]
+            marks = ",".join("?" for _ in chunk)
+            jobs = conn.execute(
+                f"SELECT id, message_uid, active, compacted FROM messages WHERE session_id = ? AND message_uid IN ({marks})"
+                " AND role = 'user' AND display_kind = 'job_delivery' ORDER BY id ASC",
+                [session_id, *chunk],
+            ).fetchall()
+            shown = {row["message_uid"] for row in jobs if row["active"] or row["compacted"]}  # already in the feed
+            first: dict[str, int] = {}
+            for row in jobs:
+                first.setdefault(row["message_uid"], int(row["id"]))
+            ids.update(row_id for uid, row_id in first.items() if uid not in shown)
+    return sorted(ids)
 
 
 def _merged_job_parts(conn: sqlite3.Connection, session_id: str) -> dict[str, list[dict[str, Any]]]:
@@ -3948,8 +3961,44 @@ async def _read_capped(request: Request, limit: int) -> bytes | None:
     return b"".join(chunks)
 
 
+AVATAR_CACHE_CONTROL = "private, max-age=3600"
+
+
 def _avatar_url(filename: str) -> str:
     return f"/api/plugins/hermes-mini/avatar/{quote(filename, safe='')}" if filename else ""
+
+
+def _hermes_avatar_payload() -> tuple[bytes, str, str] | None:
+    """Hermes's own avatar bytes, media type and short content hash, or ``None``."""
+    loaded = core.hermes_avatar_data()
+    if loaded is None:
+        return None
+    data, media = loaded
+    digest = hashlib.sha256(data).hexdigest()[:12]
+    return data, media, digest
+
+
+def _hermes_avatar_url() -> str:
+    loaded = _hermes_avatar_payload()
+    if loaded is None:
+        return ""
+    _, _, digest = loaded
+    return f"/api/plugins/hermes-mini/avatar?v={digest}"
+
+
+def _etag_matches(header_value: str, etag: str) -> bool:
+    if not header_value:
+        return False
+    target = etag.strip('"')
+    for candidate in header_value.split(","):
+        token = candidate.strip()
+        if token == "*":
+            return True
+        if token.startswith("W/"):
+            token = token[2:].strip()
+        if token.strip('"') == target:
+            return True
+    return False
 
 
 def _identity_payload() -> dict[str, Any]:
@@ -3961,8 +4010,8 @@ def _identity_payload() -> dict[str, Any]:
         "name": identity["name"],
         # Where the name came from, so a caller can explain it.
         "name_source": identity["source"],
-        # An uploaded picture wins; otherwise use the picture Hermes already has for this bot.
-        "avatar_url": _avatar_url(avatar_file) if avatar_file else core.hermes_avatar_data_url(),
+        # An uploaded picture wins; otherwise serve Hermes's picture over a cacheable versioned URL.
+        "avatar_url": _avatar_url(avatar_file) if avatar_file else _hermes_avatar_url(),
         "home_label": identity["home_label"],
         "onboarding_complete": settings["onboarding"]["complete"],
         "saved_name": settings["agent"]["name"],
@@ -4053,6 +4102,20 @@ async def forget_uploaded_avatar():
         log.warning("forget uploaded picture failed: %s", exc)
         return JSONResponse({"detail": "Could not update your settings."}, status_code=500)
     return JSONResponse({"removed": removed, **_identity_payload()})
+
+
+@router.get("/avatar")
+async def get_hermes_avatar(request: Request):
+    """Serve Hermes's own bot picture with ETag and Cache-Control so /status never inlines base64."""
+    loaded = _hermes_avatar_payload()
+    if loaded is None:
+        return JSONResponse({"detail": "not found"}, status_code=404)
+    data, media, digest = loaded
+    etag = f'"{digest}"'
+    headers = {"ETag": etag, "Cache-Control": AVATAR_CACHE_CONTROL}
+    if _etag_matches(request.headers.get("if-none-match", ""), etag):
+        return Response(status_code=304, headers=headers)
+    return Response(content=data, media_type=media, headers=headers)
 
 
 @router.get("/avatar/{filename}")

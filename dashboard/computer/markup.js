@@ -27,7 +27,7 @@ export const botScreenHtml = (NAME) => `
     <div id="bsPad" class="bs-pad" hidden aria-label="Trackpad">
       <span class="bs-pad-label">Trackpad</span>
     </div>
-    <button id="bsHelp" class="bs-help-btn" type="button" aria-label="How to use the trackpad" title="How to use the trackpad" hidden>?</button>
+    <button id="bsHelp" class="bs-help-btn" type="button" aria-label="How to use the trackpad" title="How to use the trackpad" aria-controls="bsHelpSheet" aria-expanded="false" hidden>?</button>
     <!-- Floating over the desktop itself, never in the flow: ownership on the left, actions on the right.
          The wrapper and the label are click-through so the remote desktop keeps the pixels around them;
          only the action buttons take taps. z-index above .bs-overlay so reconnect stays usable. -->
