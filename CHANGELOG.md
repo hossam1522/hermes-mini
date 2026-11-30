@@ -22,10 +22,14 @@ All notable changes to this project are documented here. The format follows
 - Skills mentioned mid-sentence render as inline bolt pills right at that word (ignoring URLs and file paths), and inserting any skill or scheduled-task pill always leaves a clean space before the caret.
 - Bookmarking a reply animates lifting the bookmark into the top-right Tools icon with a filled bookmarked state on a named stacking layer.
 - User message bubbles use a plain solid fill instead of a gradient.
+- Agent profile pictures in `/status` and `/identity` now use a versioned `/api/plugins/hermes-mini/avatar?v=<hash>` URL instead of inline base64 data URLs; `GET /api/plugins/hermes-mini/avatar` serves the image with `ETag` and `Cache-Control: private, max-age=3600` (`304` on matching `If-None-Match`, `404` when absent), and `dashboard/identity.js` fetches `/status` with `cache: "no-store"` so photo updates refresh at once.
+- Inbox and search backend helpers (`_merged_job_ids`, `_scope_titles`) batch folded-row job lookups to one query per session and filter active in-scope sessions directly in SQL.
 
 ### Fixed
 
 - First-run `ensureHome()` no longer overwrites an explicitly selected chat from the drawer (including read-only foreign chats) with an empty draft.
+- Remote computer viewer `applyFloatLayout()` computes unzoomed bounds mathematically without clearing `style.transform`, avoiding synchronous forced reflows while zoomed.
+- Remote computer trackpad help sheet (`#bsHelpSheet`) focuses `#bsHelpClose` when opened, traps `Tab` inside the sheet, closes only the help sheet on `Escape`, and returns focus to `#bsHelp`.
 
 ## [0.4.0] — 2026-11-27
 

@@ -109,6 +109,41 @@ async function viewerHash(viewerId) {
   }
 }
 
+// Recover a canvas/title box before local CSS translate/scale transforms (origin 0 0) without clearing style.transform.
+export function unzoomedRect(rect, transform = "") {
+  if (!rect) return null;
+  let tx = 0;
+  let ty = 0;
+  let z = 1;
+  if (transform && transform !== "none") {
+    const t = /translate\(\s*([+-]?\d*\.?\d+)px\s*,\s*([+-]?\d*\.?\d+)px\s*\)/.exec(transform);
+    if (t) {
+      tx = Number(t[1]);
+      ty = Number(t[2]);
+    } else {
+      const tyOnly = /translateY\(\s*([+-]?\d*\.?\d+)px\s*\)/.exec(transform);
+      if (tyOnly) ty = Number(tyOnly[1]);
+    }
+    const s = /scale\(\s*([+-]?\d*\.?\d+)\s*\)/.exec(transform);
+    if (s) {
+      const parsed = Number(s[1]);
+      if (parsed > 0) z = parsed;
+    }
+  }
+  const left = rect.left - tx;
+  const top = rect.top - ty;
+  const width = rect.width / z;
+  const height = rect.height / z;
+  return {
+    left,
+    top,
+    width,
+    height,
+    right: left + width,
+    bottom: top + height,
+  };
+}
+
 export function createBotScreen(deps) {
   AGENT = String(deps.agentName || "Hermes");
   const safeName = AGENT.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
@@ -124,6 +159,7 @@ export function createBotScreen(deps) {
   const pad = $("bsPad");
   const helpBtn = $("bsHelp");
   const helpSheet = $("bsHelpSheet");
+  const helpClose = $("bsHelpClose");
   // Phones (touch, not docked): the picture sits at the top and a visible trackpad fills the space below it.
   const touchQuery = window.matchMedia("(hover: none) and (pointer: coarse)");
   // Touch on the desktop works like a laptop trackpad while you are in control (trackpad.js).
@@ -577,11 +613,8 @@ export function createBotScreen(deps) {
     }
 
     // Re-read after the inset change: the host may already be shorter, so the canvas may have moved. The trackpad's
-    // zoom is a transform on the canvas; measure the picture without it so the controls stay put while zoomed.
-    const zoomTransform = canvas.style.transform;
-    if (zoomTransform) canvas.style.transform = "";
-    const image = canvas.getBoundingClientRect();
-    if (zoomTransform) canvas.style.transform = zoomTransform;
+    // zoom is a transform on the canvas; invert it mathematically so we measure the picture without triggering reflow.
+    const image = unzoomedRect(canvas.getBoundingClientRect(), canvas.style.transform);
     floatRow.classList.remove("bs-float-fallback");
     const top = Math.max(0, image.bottom - stageRect.top + FLOAT_GAP_PX); // the row sits under the picture
     const left = Math.max(0, image.left - stageRect.left + FLOAT_INSET_PX);
@@ -591,10 +624,10 @@ export function createBotScreen(deps) {
     stage.style.setProperty("--bs-float-right", `${right}px`);
     // The title rides down from the header to sit just above the centred picture.
     if (titleEl) {
-      titleEl.style.transform = "";
-      const titleRect = titleEl.getBoundingClientRect();
+      const titleRect = unzoomedRect(titleEl.getBoundingClientRect(), titleEl.style.transform);
       const dy = Math.max(0, image.top - FLOAT_GAP_PX - titleRect.bottom);
-      titleEl.style.transform = dy ? `translateY(${dy}px)` : "";
+      const nextTransform = dy ? `translateY(${dy}px)` : "";
+      if (titleEl.style.transform !== nextTransform) titleEl.style.transform = nextTransform;
     }
   }
 
@@ -1258,6 +1291,7 @@ export function createBotScreen(deps) {
     attaching = false;
     clearRetry();
     clearIdleTimers();
+    closeHelpSheet({ restoreFocus: false });
     stopFloatWatch({ keepLayout: true });
     // Closing the stream removes noVNC's canvas at once; leave a still of the last frame in its place so the pane
     // slides out with the picture instead of empty. Removed once the pane is hidden or reopened.
@@ -1403,8 +1437,30 @@ export function createBotScreen(deps) {
     }
   }
 
+  let helpOpener = null;
+
+  function openHelpSheet() {
+    if (!helpSheet || !helpSheet.hidden) return;
+    helpOpener = shell.contains(document.activeElement) ? document.activeElement : helpBtn;
+    helpSheet.hidden = false;
+    if (helpBtn) helpBtn.setAttribute("aria-expanded", "true");
+    const target = helpClose || helpSheet;
+    if (target && typeof target.focus === "function") target.focus({ preventScroll: true });
+  }
+
+  function closeHelpSheet({ restoreFocus = true } = {}) {
+    if (!helpSheet || helpSheet.hidden) return;
+    helpSheet.hidden = true;
+    if (helpBtn) helpBtn.setAttribute("aria-expanded", "false");
+    const opener = helpOpener;
+    helpOpener = null;
+    if (!restoreFocus) return;
+    const target = opener && opener.isConnected ? opener : helpBtn;
+    if (target && typeof target.focus === "function") target.focus({ preventScroll: true });
+  }
+
   function trapFocus(event) {
-    const scope = shell;
+    const scope = helpSheet && !helpSheet.hidden ? helpSheet : shell;
     const items = [...scope.querySelectorAll("button, input, textarea, [tabindex]:not([tabindex='-1'])")].filter(
       (node) => !node.disabled && !node.hidden && node.offsetParent !== null,
     );
@@ -1437,10 +1493,10 @@ export function createBotScreen(deps) {
       autoTakeOver(() => clickRemoteAtClient(clientX, clientY, button === 2 ? 4 : 1));
     }, true);
   }
-  // Trackpad help: the ? opens a sheet of gestures; any tap closes it.
+  // Trackpad help: the ? opens a sheet of gestures; any tap or Escape closes only the sheet.
   if (helpBtn && helpSheet) {
-    helpBtn.addEventListener("click", () => { helpSheet.hidden = false; });
-    helpSheet.addEventListener("click", () => { helpSheet.hidden = true; });
+    helpBtn.addEventListener("click", () => openHelpSheet());
+    helpSheet.addEventListener("click", () => closeHelpSheet());
   }
   // Anything the person sends to the remote restarts the 20 s hand-back clock. Local view gestures (a pinch on the
   // pad, the page scrolling outside the picture) never reach these surfaces.
@@ -1726,7 +1782,7 @@ export function createBotScreen(deps) {
   // Typing while watching takes over too: the key is held back and sent once control lands.
   // On the shell in the capture phase, so it also works before the picture has ever been clicked (the header has focus).
   shell.addEventListener("keydown", (event) => {
-    if (!openFlag || iHold() || event.defaultPrevented) return;
+    if (!openFlag || (helpSheet && !helpSheet.hidden) || iHold() || event.defaultPrevented) return;
     const key = remoteKeyFor(event);
     if (!key || !canAutoTakeOver()) return;
     event.preventDefault();
@@ -1820,6 +1876,17 @@ export function createBotScreen(deps) {
   });
 
   shell.addEventListener("keydown", (event) => {
+    if (helpSheet && !helpSheet.hidden) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        closeHelpSheet();
+        return;
+      }
+      if (event.key === "Tab" && !event.defaultPrevented) trapFocus(event);
+      event.stopPropagation();
+      return;
+    }
     // While the remote canvas holds control, keys (including Tab and Escape) belong to the remote. In watch mode the
     // canvas cannot use them, so the panel keeps its focus trap and Escape closes the viewer.
     const remoteOwnsKeys = event.target === kbd || (host.contains(event.target) && iHold());

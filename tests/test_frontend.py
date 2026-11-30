@@ -1170,5 +1170,287 @@ class TodoParentRowActionsTest(unittest.TestCase):
         self.assertIn("danger: true,", js)
 
 
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class IdentityAvatarFrontendTest(unittest.TestCase):
+    """Frontend uses the versioned avatar URL from /status and refreshes it after a photo change."""
+
+    def test_identity_uses_versioned_url_and_refreshes_on_reload(self):
+        script = r"""
+import assert from "node:assert/strict";
+
+const attrs = new Map();
+const listeners = new Map();
+const avatarEl = {
+  dataset: {},
+  _src: "",
+  get src() { return this._src; },
+  set src(v) { this._src = v; attrs.set("src", v); },
+  getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+  setAttribute(k, v) { attrs.set(k, String(v)); },
+  addEventListener(type, fn) { listeners.set(type, fn); },
+  classList: { remove() {}, add() {} },
+};
+const elements = new Map([["agentAvatar", avatarEl]]);
+globalThis.location = { pathname: "/dashboard-plugins/hermes-mini/" };
+globalThis.document = {
+  title: "",
+  getElementById: (id) => elements.get(id) || null,
+  querySelector: () => null,
+  dispatchEvent: () => {},
+};
+globalThis.window = { __hermesMiniSessionToken: async () => "" };
+globalThis.CustomEvent = class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } };
+
+const responses = [
+  { name: "Hermes", avatar_url: "/api/plugins/hermes-mini/avatar?v=aaa111222333", home_label: "Hermes" },
+  { name: "Hermes", avatar_url: "/api/plugins/hermes-mini/avatar?v=bbb444555666", home_label: "Hermes" },
+];
+const fetchCalls = [];
+globalThis.fetch = async (url, init) => {
+  fetchCalls.push({ url, init });
+  const payload = responses.shift();
+  return { ok: true, status: 200, async json() { return payload; } };
+};
+
+const identity = await import(process.argv[1]);
+await identity.boot();
+assert.equal(avatarEl.src, "/api/plugins/hermes-mini/avatar?v=aaa111222333");
+assert.equal(fetchCalls[0].init.cache, "no-store");
+
+await identity.loadStatus();
+assert.equal(avatarEl.src, "/api/plugins/hermes-mini/avatar?v=bbb444555666");
+assert.equal(fetchCalls[1].init.cache, "no-store");
+
+// Error fallback switches to placeholder once.
+listeners.get("error")();
+assert.equal(avatarEl.src, "avatar-placeholder.png");
+"""
+        proc = subprocess.run(
+            ["node", "--input-type=module", "-e", script, (DASHBOARD / "identity.js").as_uri()],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, f"node failed:\n{proc.stderr}\n{proc.stdout}")
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class ComputerViewerLayoutAndHelpTest(unittest.TestCase):
+    """applyFloatLayout computes the unzoomed box without writing style.transform, and help sheet traps focus/Escape."""
+
+    def test_no_empty_transform_write_and_help_sheet_focus_escape(self):
+        screen_uri = (DASHBOARD / "computer" / "screen.js").as_uri()
+        script = r"""
+import assert from "node:assert/strict";
+
+function makeClassList(initial = []) {
+  const set = new Set(initial);
+  return {
+    add: (...xs) => xs.forEach((x) => set.add(x)),
+    remove: (...xs) => xs.forEach((x) => set.delete(x)),
+    toggle: (x, force) => (force === undefined ? (set.has(x) ? set.delete(x) : set.add(x)) : (force ? set.add(x) : set.delete(x))),
+    contains: (x) => set.has(x),
+  };
+}
+
+function makeNode(id, tag = "div") {
+  const attrs = new Map();
+  const listeners = new Map();
+  const styleProps = new Map();
+  const node = {
+    id,
+    tagName: tag.toUpperCase(),
+    hidden: false,
+    disabled: false,
+    isConnected: true,
+    offsetParent: {},
+    textContent: "",
+    value: "",
+    dataset: {},
+    children: [],
+    classList: makeClassList(),
+    style: {
+      setProperty: (k, v) => styleProps.set(k, String(v)),
+      removeProperty: (k) => styleProps.delete(k),
+      getPropertyValue: (k) => styleProps.get(k) || "",
+      transform: "",
+    },
+    getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+    setAttribute: (k, v) => attrs.set(k, String(v)),
+    addEventListener(type, fn, opts) {
+      const cap = typeof opts === "boolean" ? opts : Boolean(opts && opts.capture);
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push({ fn, cap });
+    },
+    dispatchEvent(ev) {
+      ev.target = ev.target || node;
+      ev.currentTarget = node;
+      ev.defaultPrevented = false;
+      ev.preventDefault = () => { ev.defaultPrevented = true; };
+      ev.stopPropagation = () => {};
+      for (const { fn } of listeners.get(ev.type) || []) fn(ev);
+    },
+    focus() { document.activeElement = node; },
+    blur() { if (document.activeElement === node) document.activeElement = document.body; },
+    contains(other) {
+      if (other === node) return true;
+      return node.children.some((c) => c.contains(other));
+    },
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    replaceChildren: () => {},
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+  };
+  return node;
+}
+
+const byId = new Map();
+const mk = (id, tag) => {
+  const n = makeNode(id, tag);
+  byId.set(id, n);
+  return n;
+}
+
+const shell = mk("botScreen", "section");
+shell.hidden = true;
+const backBtn = mk("bsBack", "button");
+const titleEl = mk("bsTitle", "h2");
+titleEl.getBoundingClientRect = () => ({ left: 40, top: 10, right: 240, bottom: 38, width: 200, height: 28 });
+const banner = mk("bsBanner", "p");
+const stage = mk("bsStage", "div");
+stage.getBoundingClientRect = () => ({ left: 0, top: 48, right: 400, bottom: 648, width: 400, height: 600 });
+const host = mk("bsHost", "div");
+const overlay = mk("bsOverlay", "div");
+const overlayTitle = mk("bsOverlayTitle", "h3");
+const overlayBody = mk("bsOverlayBody", "p");
+const startBtn = mk("bsStart", "button");
+const pad = mk("bsPad", "div");
+pad.hidden = true;
+const helpBtn = mk("bsHelp", "button");
+helpBtn.hidden = true;
+const floatRow = mk("bsFloat", "div");
+const leaseBadge = mk("bsLease", "span");
+const handbackBtn = mk("bsHandback", "button");
+const reconnectBtn = mk("bsReconnect", "button");
+const copyBtn = mk("bsCopy", "button");
+const pasteBtn = mk("bsPaste", "button");
+const keyboardBtn = mk("bsKeyboard", "button");
+const helpSheet = mk("bsHelpSheet", "div");
+helpSheet.hidden = true;
+const helpClose = mk("bsHelpClose", "button");
+helpSheet.children = [helpClose];
+helpSheet.querySelectorAll = () => [helpClose];
+const kbd = mk("bsKbd", "textarea");
+const imagePick = mk("bsImagePick", "input");
+const menuBtn = mk("menuBtn", "button");
+
+// Canvas inside host with a zoomed transform and write spy on style.transform.
+const canvas = makeNode("canvas", "canvas");
+const transformWrites = [];
+let canvasTransform = "translate(-30px, -15px) scale(2)";
+Object.defineProperty(canvas.style, "transform", {
+  get() { return canvasTransform; },
+  set(v) { transformWrites.push(v); canvasTransform = v; },
+});
+// Unzoomed box is left=20, top=100, width=360, height=200 (right=380, bottom=300).
+// With translate(-30px, -15px) scale(2): left=-10, top=85, width=720, height=400.
+canvas.getBoundingClientRect = () => ({ left: -10, top: 85, right: 710, bottom: 485, width: 720, height: 400 });
+host.children = [canvas];
+host.querySelectorAll = (sel) => (sel === "canvas" ? [canvas] : []);
+
+shell.children = [backBtn, titleEl, banner, stage, helpSheet, kbd, imagePick];
+stage.children = [host, overlay, pad, helpBtn, floatRow];
+shell.querySelectorAll = () => [backBtn, helpBtn, helpClose];
+
+const rafQueue = [];
+globalThis.location = { pathname: "/dashboard-plugins/hermes-mini/", protocol: "http:", host: "localhost" };
+globalThis.document = {
+  body: { classList: makeClassList(), insertAdjacentHTML() {} },
+  documentElement: { style: {} },
+  activeElement: menuBtn,
+  addEventListener() {},
+  getElementById: (id) => byId.get(id) || null,
+  querySelector: () => null,
+};
+globalThis.window = {
+  innerHeight: 800,
+  visualViewport: { height: 800, addEventListener() {} },
+  addEventListener() {},
+  matchMedia: () => ({ matches: false, addEventListener() {} }),
+};
+globalThis.history = { state: null, pushState() {}, back() {} };
+globalThis.getComputedStyle = () => ({ position: "static", display: "block", visibility: "visible", getPropertyValue: () => "" });
+globalThis.MutationObserver = class { observe() {} disconnect() {} };
+globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+globalThis.requestAnimationFrame = (fn) => { rafQueue.push(fn); return rafQueue.length; };
+globalThis.cancelAnimationFrame = () => {};
+
+const mod = await import(process.argv[1]);
+const rect = mod.unzoomedRect({ left: -10, top: 85, right: 710, bottom: 485, width: 720, height: 400 }, "translate(-30px, -15px) scale(2)");
+assert.deepEqual(rect, { left: 20, top: 100, width: 360, height: 200, right: 380, bottom: 300 });
+
+const screen = mod.createBotScreen({
+  agentName: "Hermes",
+  getConnection: () => ({ ready: false, epoch: 1 }),
+  rpc: async () => ({}),
+  isDocked: () => false,
+});
+
+await screen.open();
+// Run pending float layout rAF while canvas is zoomed.
+while (rafQueue.length) rafQueue.shift()();
+// Also trigger dockedChanged to force another scheduleFloatLayout + applyFloatLayout pass.
+screen.dockedChanged();
+while (rafQueue.length) rafQueue.shift()();
+
+assert.deepEqual(transformWrites, [], `applyFloatLayout must not write canvas.style.transform, got: ${JSON.stringify(transformWrites)}`);
+assert.equal(stage.style.getPropertyValue("--bs-float-top"), "259px"); // 300 - 48 + 7
+assert.equal(stage.style.getPropertyValue("--bs-float-left"), "28px"); // 20 - 0 + 8
+assert.equal(stage.style.getPropertyValue("--bs-float-right"), "28px"); // 400 - 380 + 8
+
+// Help sheet: open focuses close button, Tab traps inside sheet, Escape closes only sheet and returns focus to opener.
+helpBtn.hidden = false;
+helpBtn.focus();
+helpBtn.dispatchEvent({ type: "click" });
+assert.equal(helpSheet.hidden, false);
+assert.equal(helpBtn.getAttribute("aria-expanded"), "true");
+assert.equal(document.activeElement, helpClose);
+
+let tabPrevented = false;
+shell.dispatchEvent({
+  type: "keydown",
+  key: "Tab",
+  shiftKey: false,
+  target: helpClose,
+  preventDefault() { tabPrevented = true; this.defaultPrevented = true; },
+});
+assert.equal(document.activeElement, helpClose);
+
+shell.dispatchEvent({ type: "keydown", key: "Escape", target: helpClose });
+assert.equal(helpSheet.hidden, true);
+assert.equal(screen.isOpen(), true);
+assert.equal(helpBtn.getAttribute("aria-expanded"), "false");
+assert.equal(document.activeElement, helpBtn);
+
+// Closing via click on close button also restores focus to helpBtn.
+helpBtn.dispatchEvent({ type: "click" });
+assert.equal(document.activeElement, helpClose);
+helpSheet.dispatchEvent({ type: "click", target: helpClose });
+assert.equal(helpSheet.hidden, true);
+assert.equal(document.activeElement, helpBtn);
+"""
+        proc = subprocess.run(
+            ["node", "--input-type=module", "-e", script, screen_uri],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, f"node failed:\n{proc.stderr}\n{proc.stdout}")
+
+    def test_apply_float_layout_has_no_empty_canvas_transform_write(self):
+        js = (DASHBOARD / "computer" / "screen.js").read_text(encoding="utf-8")
+        body = js[js.index("function applyFloatLayout()"):js.index("function scheduleFloatLayout()")]
+        self.assertNotIn('canvas.style.transform = ""', body)
+        self.assertIn("unzoomedRect(canvas.getBoundingClientRect(), canvas.style.transform)", body)
+
+
 if __name__ == "__main__":
     unittest.main()

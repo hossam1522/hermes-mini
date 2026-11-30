@@ -7,7 +7,18 @@
 //
 // Imported by app.js as a normal ES module, so there is exactly one place that talks to these routes.
 
-const API = "/api/plugins/hermes-mini";
+const PREFIX = (() => {
+  if (typeof location === "undefined" || !location.pathname) return "";
+  const at = location.pathname.indexOf("/dashboard-plugins/");
+  return at > 0 ? location.pathname.slice(0, at) : "";
+})();
+const API = `${PREFIX}/api/plugins/hermes-mini`;
+
+function resolveAvatarUrl(raw) {
+  if (typeof raw !== "string" || !raw) return "";
+  if (PREFIX && raw.startsWith("/api/")) return `${PREFIX}${raw}`;
+  return raw;
+}
 
 const state = {
   identity: {
@@ -80,7 +91,14 @@ function applyIdentityToPage() {
 
   const avatar = $("agentAvatar");
   if (avatar) {
-    avatar.src = state.identity.avatar_url || "avatar-placeholder.png";
+    if (!avatar.dataset.fallbackWired) {
+      avatar.dataset.fallbackWired = "1";
+      avatar.addEventListener("error", () => {
+        if (avatar.getAttribute("src") !== "avatar-placeholder.png") avatar.src = "avatar-placeholder.png";
+      });
+    }
+    const nextSrc = state.identity.avatar_url || "avatar-placeholder.png";
+    if (avatar.getAttribute("src") !== nextSrc) avatar.src = nextSrc;
     avatar.classList.remove("loading");
   }
   const input = $("input");
@@ -119,12 +137,12 @@ function applyCapabilities() {
 
 export async function loadStatus() {
   try {
-    const data = await apiJson("/status");
+    const data = await apiJson("/status", { cache: "no-store" });
     if (data && typeof data === "object") {
       state.identity = {
         name: typeof data.name === "string" && data.name ? data.name : "Hermes",
         name_source: data.name_source || "default",
-        avatar_url: data.avatar_url || "",
+        avatar_url: resolveAvatarUrl(data.avatar_url),
         home_label: data.home_label || data.name || "Hermes",
         onboarding_complete: data.onboarding_complete === true,
         has_custom_avatar: data.has_custom_avatar === true,

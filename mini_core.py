@@ -506,25 +506,29 @@ def hermes_avatar() -> Path | None:
     return None
 
 
-def hermes_avatar_data_url() -> str:
-    """The bot picture as an inline ``data:`` URL, or ``""``.
-
-    A plain ``<img src="/api/...">`` cannot carry the dashboard's session token, so the picture
-    travels with the identity payload instead of through a protected route. The format is taken
-    from the bytes themselves, and an oversized file is ignored rather than bloating every load.
-    """
+def hermes_avatar_data() -> tuple[bytes, str] | None:
+    """The bot picture bytes and MIME type, or ``None`` when absent, unreadable, invalid, or oversized."""
     path = hermes_avatar()
     if path is None:
-        return ""
+        return None
     try:
         data = path.read_bytes()
     except OSError:
-        return ""
+        return None
     if not data or len(data) > _HERMES_AVATAR_MAX_BYTES:
-        return ""
+        return None
     media = sniff_image_type(data)
     if not media:
+        return None
+    return data, media
+
+
+def hermes_avatar_data_url() -> str:
+    """The bot picture as an inline ``data:`` URL, or ``""``."""
+    loaded = hermes_avatar_data()
+    if loaded is None:
         return ""
+    data, media = loaded
     return f"data:{media};base64,{base64.b64encode(data).decode('ascii')}"
 
 
