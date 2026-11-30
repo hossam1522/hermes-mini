@@ -1084,6 +1084,21 @@ assert.equal(restoredLive.dirty, true);
 assert.ok(restoredLive.timer !== 0, 'restoreLiveTree must arm scheduleCheck timer');
 stopAct.abandonActive({ removeDom: true });
 
+// 14e. restoreLiveTree replaces a history-rendered copy of the same tree instead of leaving two
+const dupLog = makeNode('div', 'log');
+const dupHistory = makeNode('div', 'activity-tree collapsed');
+dupHistory.dataset.treeId = 'dup-run-1';
+dupLog.append(dupHistory);
+const dupTree = { id: 'dup-run-1', status: 'running', title: 'Comprobando', steps: ['Paso 1'], started_at: 100, ended_at: 0 };
+const dupAct = createActivity({ el: makeNode, logEl: dupLog, api: async () => ({ trees: [dupTree] }) });
+await dupAct.loadSessionTrees('chat-dup');
+const dupRestored = dupAct.restoreLiveTree({ sid: 'chat-dup' });
+assert.ok(dupRestored, 'running tree restores over the history copy');
+const dupNodes = dupLog.children.filter((n) => n.dataset && n.dataset.treeId === 'dup-run-1');
+assert.equal(dupNodes.length, 1, 'exactly one node for the restored tree');
+assert.equal(dupNodes[0], dupRestored.el, 'the surviving node is the live tree');
+dupAct.abandonActive({ removeDom: true });
+
 // Failed /narrate while hidden marks tree.dirty = true; returning to foreground rearms scheduleCheck even when dirty=false
 stopHidden = false;
 narrateShouldFail = true;

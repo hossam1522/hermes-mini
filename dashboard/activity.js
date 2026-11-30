@@ -1610,11 +1610,18 @@ export function createActivity(deps = {}) {
     renderTreeDOM(restored);
     renderedIds.add(restored.id);
     if (logEl) {
+      // The history pass may already have placed this record (a running tree that already has an assistant row
+      // after it is drawn as done). Restoring the live copy must replace that node in place, not add a second one.
+      const dup = [...(logEl.children || [])]
+        .find((node) => node.dataset && node.dataset.treeId === String(runningRec.id)) || null;
       if (insertBefore && insertBefore.parentNode === logEl) {
         logEl.insertBefore(restored.el, insertBefore);
+      } else if (dup) {
+        logEl.insertBefore(restored.el, dup);
       } else {
         logEl.append(restored.el);
       }
+      if (dup) dup.remove();
     }
     active = restored;
     if (restored.status === "running") {
