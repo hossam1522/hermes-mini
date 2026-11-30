@@ -25,6 +25,11 @@ All notable changes to this project are documented here. The format follows
 - Dictation posts recorded audio directly to Hermes' built-in `/api/audio/transcribe` endpoint instead of importing private `tools.transcription_tools` internals, removing the plugin's `/dictate` wrapper route (resolves #2).
 - Agent profile pictures in `/status` and `/identity` now use a versioned `/api/plugins/hermes-mini/avatar?v=<hash>` URL instead of inline base64 data URLs; `GET /api/plugins/hermes-mini/avatar` serves the image with `ETag` and `Cache-Control: private, max-age=3600` (`304` on matching `If-None-Match`, `404` when absent), and `dashboard/identity.js` fetches `/status` with `cache: "no-store"` so photo updates refresh at once (fetching with `X-Hermes-Session-Token` in loopback mode).
 - Inbox and search backend helpers (`_merged_job_ids`, `_scope_titles`) batch folded-row job lookups to one query per session and filter active in-scope sessions directly in SQL.
+- Service worker (`dashboard/sw.js`, `hermes-mini-v130`) uses cache-first for immutable `vendor/`, icon, font, and manifest assets, network-first with a 1200 ms cache fallback for first-party HTML/JS/CSS, and moves secondary `highlight.js` languages and non-startup icons into `OPTIONAL_CORE`.
+- Frontend streaming, polling, and media memory (`dashboard/md.js`, `dashboard/app.js`):
+  - `paintTurn()` records per-paint duration on the active turn and disables `applyLiveWordFade()` once a reply exceeds 2500 characters or a paint takes longer than 16 ms, while `render()` in `dashboard/md.js` skips `highlight.js` on unclosed fenced code blocks during streaming (`{ streaming: true }`).
+  - `pollBusyChats()` switches from a fixed 3 s interval to an adaptive cadence: 3 s while `state.streaming` or shortly after busy session activity, 15 s when idle, and paused whenever `document.hidden` is true.
+  - Replaced the unbounded `mediaCache` `Map` with a bounded LRU cache (60 entries / 24 MB, evicting least-recently-used entries and revoking any `blob:` URLs via `URL.revokeObjectURL`) while keeping the existing `has`/`get`/`set` caller contract.
 
 ### Fixed
 

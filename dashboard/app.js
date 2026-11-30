@@ -3489,7 +3489,91 @@ function refreshBookmarkMarks() {
 // /api/fs/read-data-url (the desktop app's path renderer) and shown under the text. Tap = full screen.
 const MEDIA_PATH_RE = /(?:^|[\s`'"(\[]|MEDIA:)((?:\/|~\/)[^\s`'"<>()\[\]]+?\.(?:png|jpe?g|gif|webp))(?=$|[\s`'")\].,;:!?])/gi;
 const MAX_INLINE_MEDIA = 50; // a Markdown reply can put at most this many local pictures inline, same as the grid
-const mediaCache = new Map(); // path -> Promise<dataUrl|null>
+const MEDIA_CACHE_MAX_ENTRIES = 60;
+const MEDIA_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+
+// Bounded LRU cache for fetched image promises/URLs so long sessions and chat switches cannot retain
+// base64 data URLs without limit; evicts least-recently-used entries and revokes any blob: URLs.
+function createMediaCache({ maxEntries = MEDIA_CACHE_MAX_ENTRIES, maxBytes = MEDIA_CACHE_MAX_BYTES } = {}) {
+  const map = new Map(); // path -> { value, bytes, url }
+  let totalBytes = 0;
+
+  const revokeIfBlob = (url) => {
+    if (typeof url === "string" && url.startsWith("blob:") && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      URL.revokeObjectURL(url);
+    }
+  };
+
+  const dropEntry = (key, entry) => {
+    map.delete(key);
+    totalBytes = Math.max(0, totalBytes - entry.bytes);
+    revokeIfBlob(entry.url);
+  };
+
+  const evict = (keepKey) => {
+    for (const [key, entry] of map) {
+      if (map.size <= maxEntries && totalBytes <= maxBytes) break;
+      if (key === keepKey && map.size <= 1) break;
+      if (key === keepKey) continue;
+      dropEntry(key, entry);
+    }
+  };
+
+  const cache = {
+    get size() { return map.size; },
+    get bytes() { return totalBytes; },
+    has(key) { return map.has(key); },
+    get(key) {
+      const entry = map.get(key);
+      if (!entry) return undefined;
+      map.delete(key);
+      map.set(key, entry);
+      return entry.value;
+    },
+    set(key, value) {
+      const isStr = typeof value === "string";
+      const prev = map.get(key);
+      if (prev) {
+        map.delete(key);
+        totalBytes = Math.max(0, totalBytes - prev.bytes);
+        if (!isStr || prev.url !== value) revokeIfBlob(prev.url);
+      }
+      const entry = { value, bytes: isStr ? value.length : 0, url: isStr ? value : null };
+      totalBytes += entry.bytes;
+      map.set(key, entry);
+      evict(key);
+      if (!isStr && value && typeof value.then === "function") {
+        Promise.resolve(value).then((url) => {
+          if (typeof url !== "string" || !url) return;
+          if (map.get(key) !== entry) {
+            // Evicted or overwritten while in flight: release any blob: URL before dropping it.
+            revokeIfBlob(url);
+            return;
+          }
+          entry.url = url;
+          entry.bytes = url.length;
+          totalBytes += entry.bytes;
+          evict(key);
+        }, () => {});
+      }
+      return cache;
+    },
+    delete(key) {
+      const entry = map.get(key);
+      if (!entry) return false;
+      dropEntry(key, entry);
+      return true;
+    },
+    clear() {
+      for (const entry of map.values()) revokeIfBlob(entry.url);
+      map.clear();
+      totalBytes = 0;
+    },
+  };
+  return cache;
+}
+
+const mediaCache = createMediaCache(); // path -> Promise<dataUrl|null>
 
 function mediaPaths(text) {
   const found = [];
@@ -4339,8 +4423,22 @@ function ensureTurn() {
     row.hermesMiniMsg = messageRecord("assistant", "", {}, false); // the time is now; the text is filled in when it finishes
     setEmptyState(false);
     els.log.append(row);
-    state.turn = { row, bubble, content, status, text: "", raf: 0, timer: 0, lastPaint: 0, narrationVisible: false, narration };
+    state.turn = {
+      row,
+      bubble,
+      content,
+      status,
+      text: "",
+      raf: 0,
+      timer: 0,
+      lastPaint: 0,
+      lastPaintMs: 0,
+      wordFadeDisabled: false,
+      narrationVisible: false,
+      narration,
+    };
     paintTurn(state.turn);
+    accelerateBusyPoll();
   }
   return state.turn;
 }
@@ -4404,43 +4502,61 @@ function applyLiveWordFade(turn) {
   walk(turn.content);
 }
 
+const LIVE_FADE_MAX_CHARS = 2500;
+const LIVE_FADE_BUDGET_MS = 16;
+
 function paintTurn(turn) {
-  const near = nearBottom();
-  turn.content.textContent = "";
-  if (turn.text) {
-    turn.content.insertAdjacentHTML("beforeend", renderMarkdown(displayText(turn.text, { streaming: state.streaming })));
-    enhance(turn.content);
-    if (state.streaming) applyLiveWordFade(turn);
-  }
-  const treeHidesWait = Boolean(
-    state.streaming
-    && typeof activity !== "undefined"
-    && activity.hasActiveTree()
-    && !turn.text
-    && !(turn.narrationVisible && turn.narration.textContent)
-  );
-  const hasText = Boolean(turn.text && turn.text.trim());
-  const hideDotsForText = hasText && !(turn.narrationVisible && turn.narration.textContent);
-  turn.status.hidden = !state.streaming || treeHidesWait || hideDotsForText;
-  turn.row.hidden = treeHidesWait;
-  if (!turn.narrationVisible) {
-    if (state.streaming && !treeHidesWait && !hasText) {
-      if (turn.narration.textContent !== "Thinking…" || turn.narration.hidden) {
-        turn.narration.textContent = "Thinking…";
-        turn.narration.classList.remove("reveal-word");
-        void turn.narration.offsetWidth;
-        turn.narration.classList.add("reveal-word");
-      }
-      turn.narration.hidden = false;
-    } else {
-      turn.narration.textContent = "";
-      turn.narration.hidden = true;
+  // Measure each streaming paint: full Markdown re-parse + subtree word-wrapping stays responsive on long
+  // replies and slower devices by dropping per-word fade once a turn passes 2500 chars or a 16 ms frame budget.
+  const paintStart = performance.now();
+  try {
+    const near = nearBottom();
+    turn.content.textContent = "";
+    if (turn.text) {
+      turn.content.insertAdjacentHTML(
+        "beforeend",
+        renderMarkdown(displayText(turn.text, { streaming: state.streaming }), { streaming: state.streaming }),
+      );
+      enhance(turn.content);
+      const canWordFade = state.streaming
+        && !turn.wordFadeDisabled
+        && !(turn.lastPaintMs > LIVE_FADE_BUDGET_MS)
+        && turn.text.length <= LIVE_FADE_MAX_CHARS;
+      if (canWordFade) applyLiveWordFade(turn);
     }
-  } else {
-    turn.narration.hidden = !turn.narration.textContent;
+    const treeHidesWait = Boolean(
+      state.streaming
+      && typeof activity !== "undefined"
+      && activity.hasActiveTree()
+      && !turn.text
+      && !(turn.narrationVisible && turn.narration.textContent)
+    );
+    const hasText = Boolean(turn.text && turn.text.trim());
+    const hideDotsForText = hasText && !(turn.narrationVisible && turn.narration.textContent);
+    turn.status.hidden = !state.streaming || treeHidesWait || hideDotsForText;
+    turn.row.hidden = treeHidesWait;
+    if (!turn.narrationVisible) {
+      if (state.streaming && !treeHidesWait && !hasText) {
+        if (turn.narration.textContent !== "Thinking…" || turn.narration.hidden) {
+          turn.narration.textContent = "Thinking…";
+          turn.narration.classList.remove("reveal-word");
+          void turn.narration.offsetWidth;
+          turn.narration.classList.add("reveal-word");
+        }
+        turn.narration.hidden = false;
+      } else {
+        turn.narration.textContent = "";
+        turn.narration.hidden = true;
+      }
+    } else {
+      turn.narration.hidden = !turn.narration.textContent;
+    }
+    if (!turn.text && !state.streaming) turn.row.remove();
+    if (near) scrollToBottom(true);
+  } finally {
+    turn.lastPaintMs = performance.now() - paintStart;
+    if (turn.lastPaintMs > LIVE_FADE_BUDGET_MS) turn.wordFadeDisabled = true;
   }
-  if (!turn.text && !state.streaming) turn.row.remove();
-  if (near) scrollToBottom(true);
 }
 
 // Streaming deltas arrive many times a second, and each paint re-renders the whole reply. Paints are spaced at
@@ -7995,29 +8111,81 @@ function refreshDrawerActivity() {
   if (drawerApi.isOpen()) void drawerApi.refresh();
 }
 
-// Working chats pulse in the list. While the list is on screen and the page visible, ask the
-// gateway every 3 s which live sessions are mid-turn (session.active_list: working, starting, or waiting on an
-// approval) and hand their stored ids to the drawer. The chat on screen also counts while it streams.
-const BUSY_POLL_MS = 3000;
+// Working chats pulse in the list. While the list is on screen and the page visible, ask the gateway which live
+// sessions are mid-turn (session.active_list: working, starting, or waiting on an approval) using an adaptive
+// cadence: 3 s while streaming or shortly after busy activity, 15 s when idle (docked desktop keeps the drawer
+// open permanently), and paused while the tab is hidden.
+const BUSY_POLL_ACTIVE_MS = 3000;
+const BUSY_POLL_IDLE_MS = 15000;
+const BUSY_RECENT_MS = 15000;
 let busyPollBusy = false;
+let busyPollTimer = 0;
+let busyPollScheduledMs = 0;
+let lastBusyActivityAt = 0;
+
+function busyPollDelay(now = Date.now()) {
+  if (state.streaming) return BUSY_POLL_ACTIVE_MS;
+  if (lastBusyActivityAt && now - lastBusyActivityAt < BUSY_RECENT_MS) return BUSY_POLL_ACTIVE_MS;
+  return BUSY_POLL_IDLE_MS;
+}
+
+function stopBusyPoll() {
+  if (!busyPollTimer) return;
+  clearTimeout(busyPollTimer);
+  busyPollTimer = 0;
+  busyPollScheduledMs = 0;
+}
+
+function scheduleBusyPoll(delay = busyPollDelay()) {
+  stopBusyPoll();
+  if (document.hidden) return;
+  busyPollScheduledMs = delay;
+  busyPollTimer = setTimeout(() => {
+    busyPollTimer = 0;
+    busyPollScheduledMs = 0;
+    void pollBusyChats();
+  }, delay);
+}
+
+function accelerateBusyPoll() {
+  if (document.hidden) return;
+  if (busyPollTimer && busyPollScheduledMs > BUSY_POLL_ACTIVE_MS) {
+    scheduleBusyPoll(BUSY_POLL_ACTIVE_MS);
+  }
+}
+
 async function pollBusyChats() {
-  if (busyPollBusy || document.hidden || !drawerApi.isOpen()) return;
+  if (document.hidden) {
+    stopBusyPoll();
+    return;
+  }
+  if (!drawerApi.isOpen()) {
+    scheduleBusyPoll();
+    return;
+  }
+  if (busyPollBusy) return;
   busyPollBusy = true;
   try {
     const ids = new Set();
     if (state.streaming && state.viewedId) ids.add(state.viewedId);
     const result = await rpc("session.active_list", {});
+    let remoteBusy = false;
     for (const item of (result && result.sessions) || []) {
-      if (item.status && item.status !== "idle" && item.session_key) ids.add(item.session_key);
+      if (item.status && item.status !== "idle" && item.session_key) {
+        ids.add(item.session_key);
+        remoteBusy = true;
+      }
     }
+    if (remoteBusy || state.streaming) lastBusyActivityAt = Date.now();
     drawerApi.setBusy(ids);
   } catch {
     /* offline or reconnecting: keep the last known state until the next poll */
   } finally {
     busyPollBusy = false;
+    if (!document.hidden) scheduleBusyPoll();
   }
 }
-setInterval(pollBusyChats, BUSY_POLL_MS);
+scheduleBusyPoll();
 
 // ---------- Notifications ----------
 // A notification tap or an Approve/Deny button arrives from the service worker (sw.js). The page owns chat
@@ -8433,10 +8601,12 @@ applyDockedLayout();
 
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") {
+    stopBusyPoll();
     // Leaving the app: what was on screen up to now was seen, wherever it came from (ghost-dot fix, 7 Nov 2026).
     if (state.viewedId && !state.viewedUnsent && !state.readOnly) drawerApi.markSeen(state.viewedId);
     return;
   }
+  scheduleBusyPoll();
   // Back on the page: the chat on screen is read, and the list picks up activity that arrived meanwhile.
   if (state.viewedId && !state.viewedUnsent && !state.readOnly) drawerApi.markSeen(state.viewedId);
   activity.onVisibilityChange();
