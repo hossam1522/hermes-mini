@@ -189,6 +189,7 @@ export function createDrawer(deps) {
     exhausted: false, // a page came back empty: nothing further to load
     home: null, // the home row when it is not among the loaded pages
     loading: false,
+    loadingMore: false,
     error: false,
     seq: 0, // bumped by every fetch so stale replies are dropped
     rename: null, // { item, draft, error, busy, prevFocus } while the rename dialog is open
@@ -509,6 +510,7 @@ export function createDrawer(deps) {
   async function refresh() {
     const seq = ++st.seq;
     st.loading = true;
+    st.loadingMore = false;
     st.error = false;
     st.exhausted = false;
     if (!st.rows.length) render({ keepScroll: false });
@@ -548,7 +550,10 @@ export function createDrawer(deps) {
     if (st.loading || st.exhausted || st.next >= st.total) return;
     const seq = st.seq;
     st.loading = true;
-    list.append(el("div", "list-more", "Loading…")); // no rebuild: keeps focus where it is
+    st.loadingMore = true;
+    const more = el("div", "list-more", "Loading…"); // no rebuild: keeps focus where it is
+    if (sentinel.parentNode === list) list.insertBefore(more, sentinel);
+    else list.append(more);
     try {
       // Keep fetching until a page's worth of chats is listed or the listing ends, so a page that comes back short
       // (rows the client-side guard drops) still fills the list.
@@ -575,7 +580,10 @@ export function createDrawer(deps) {
     } catch {
       if (seq === st.seq) reportError("Couldn’t load more chats.");
     } finally {
-      if (seq === st.seq) st.loading = false;
+      if (seq === st.seq) {
+        st.loading = false;
+        st.loadingMore = false;
+      }
       if (st.open && seq === st.seq) render({ keepScroll: true });
     }
   }
@@ -685,7 +693,7 @@ export function createDrawer(deps) {
       }
       section.append(rowEl(item));
     }
-    if (st.loading && st.rows.length) list.append(el("div", "list-more", "Loading…"));
+    if (st.loadingMore && st.rows.length) list.append(el("div", "list-more", "Loading…"));
     if (st.rows.length) list.append(sentinel);
     renderForeign(now);
   }

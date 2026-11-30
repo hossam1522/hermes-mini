@@ -31,6 +31,7 @@ All notable changes to this project are documented here. The format follows
 - First-run `ensureHome()` no longer overwrites an explicitly selected chat from the drawer (including read-only foreign chats) with an empty draft.
 - Remote computer viewer `applyFloatLayout()` computes unzoomed bounds mathematically without clearing `style.transform`, avoiding synchronous forced reflows while zoomed.
 - Remote computer trackpad help sheet (`#bsHelpSheet`) focuses `#bsHelpClose` when opened, traps `Tab` inside the sheet, closes only the help sheet on `Escape`, and returns focus to `#bsHelp`.
+- Chats drawer no longer flashes `Loading…` above **Other chats (read-only)** during silent background refreshes (only shown on initial empty load or active scroll pagination).
 
 ## [0.4.0] — 2026-11-27
 
