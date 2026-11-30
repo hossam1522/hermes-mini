@@ -71,11 +71,11 @@ export function relativeTime(ts, now = new Date()) {
   const nowSec = (now instanceof Date ? now.getTime() : Number(now)) / 1000;
   const diff = Math.max(0, Math.floor(nowSec - sec));
   if (diff < 60) return "Just now";
-  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
-  if (diff < 86400 * 30) return `${Math.floor(diff / 86400)}d ago`;
-  if (diff < 86400 * 365) return `${Math.floor(diff / (86400 * 30))}mo ago`;
-  return `${Math.floor(diff / (86400 * 365))}y ago`;
+  if (diff < 3600) return `${Math.floor(diff / 60)}m`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
+  if (diff < 86400 * 30) return `${Math.floor(diff / 86400)}d`;
+  if (diff < 86400 * 365) return `${Math.floor(diff / (86400 * 30))}mo`;
+  return `${Math.floor(diff / (86400 * 365))}y`;
 }
 
 export { FOREIGN_SOURCES, FOREIGN_CSV, HIDDEN_SOURCES, FOREIGN_PAGE_SIZE };
@@ -794,14 +794,14 @@ export function createDrawer(deps) {
     if (!st.foreignRows.length) return;
     const expanded = Boolean(st.foreignOpen);
     const section = el("section", "group other-chats");
-    section.setAttribute("aria-label", "Other chats");
+    section.setAttribute("aria-label", "Other chats (read-only)");
     const head = el("h3", "group-head other-chats-head");
     const toggle = el("button", "other-chats-toggle");
     toggle.type = "button";
     toggle.id = "otherChatsToggle";
     toggle.setAttribute("aria-expanded", expanded ? "true" : "false");
     toggle.setAttribute("aria-controls", "otherChatsList");
-    toggle.append(el("span", "", "Other chats"));
+    toggle.append(el("span", "", "Other chats (read-only)"));
     const chevron = svgIcon(["M9 6l6 6-6 6"], 14);
     chevron.classList.add("other-chats-chevron");
     toggle.append(chevron);
@@ -845,9 +845,9 @@ export function createDrawer(deps) {
     main.append(titleLine);
     const meta = el("div", "chat-meta");
     const badge = sourceLabel(item.source);
-    if (badge) meta.append(el("span", "chat-badge", badge));
     const age = relativeTime(item.last_active, now);
-    if (age) meta.append(el("span", "chat-time", age));
+    const pillText = badge && age ? `${badge} (${age})` : (badge || age);
+    if (pillText) meta.append(el("span", "chat-badge", pillText));
     row.append(main, meta);
     row.setAttribute("aria-label", `${title}${badge ? `, from ${badge}` : ""}${age ? `, ${age}` : ""}, read-only`);
     row.addEventListener("click", () => {

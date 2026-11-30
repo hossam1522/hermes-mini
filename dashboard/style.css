@@ -1334,8 +1334,12 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .other-chats-toggle:hover, .other-chats-toggle:focus-visible { outline: none; color: var(--fg); }
 .other-chats-chevron { flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; transition: transform 150ms ease; }
 .other-chats-toggle[aria-expanded="true"] .other-chats-chevron { transform: rotate(90deg); }
-.foreign-row { min-height: 32px; padding-top: 5px; padding-bottom: 5px; }
-.foreign-row .chat-title { font-size: 15px; }
+.foreign-row { min-height: 32px; padding-top: 5px; padding-bottom: 5px; flex-wrap: nowrap; }
+.foreign-row .chat-main { min-width: 0; flex: 1; }
+.foreign-row .chat-title-line { min-width: 0; }
+.foreign-row .chat-title { font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; }
+.foreign-row .chat-meta { flex: none; white-space: nowrap; }
+.foreign-row .chat-badge { white-space: nowrap; }
 .other-chats-more {
   display: block; width: 100%; margin-top: 2px; padding: 8px 12px; border: 0; border-radius: 12px;
   background: transparent; color: var(--muted); font: inherit; font-size: 13.5px; font-weight: 500;

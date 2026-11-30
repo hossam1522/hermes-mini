@@ -79,9 +79,9 @@ assert.deepEqual(sorted.map((r) => r.id), ["b", "c", "a"]);
 const now = new Date(1_800_000_000_000);
 assert.equal(relativeTime(0, now), "");
 assert.equal(relativeTime(1_799_999_980, now), "Just now");
-assert.equal(relativeTime(1_799_999_700, now), "5m ago");
-assert.equal(relativeTime(1_799_992_800, now), "2h ago");
-assert.equal(relativeTime(1_799_740_800, now), "3d ago");
+assert.equal(relativeTime(1_799_999_700, now), "5m");
+assert.equal(relativeTime(1_799_992_800, now), "2h");
+assert.equal(relativeTime(1_799_740_800, now), "3d");
 """
         _run_node(script)
 
@@ -328,8 +328,7 @@ for (let i = 1; i < firstRows.length; i += 1) {
 }
 assert.equal(firstRows[0].dataset.readOnly, "true");
 assert.ok(firstRows[0].getAttribute("aria-label").includes("read-only"));
-assert.equal(firstRows[0].querySelector(".chat-badge").textContent, "Telegram");
-assert.ok(firstRows[0].querySelector(".chat-time").textContent.length > 0);
+assert.ok(/^Telegram \(.+\)$/.test(firstRows[0].querySelector(".chat-badge").textContent));
 assert.equal(list.querySelector('[data-id="bad-cron"]'), null);
 assert.equal(list.querySelector('[data-id="bad-arch"]'), null);
 assert.equal(firstRows[0].parentElement.querySelectorAll(".chat-dots").length, 0);
