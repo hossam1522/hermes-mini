@@ -1524,12 +1524,16 @@ assert.equal(document.activeElement, helpBtn);
         body = js[js.index("function applyFloatLayout()"):js.index("function scheduleFloatLayout()")]
         self.assertNotIn('canvas.style.transform = ""', body)
         self.assertIn("unzoomedRect(canvas.getBoundingClientRect(), canvas.style.transform)", body)
+
+
 class Task2HardeningTest(unittest.TestCase):
     """Tests for Task 2 fixes: SW caching (A3), dictation guards (A4), modal lifecycle (A7), clearLog (M1), ARIA (M6), probeAudio (B2)."""
 
     def test_service_worker_splits_core_and_uses_cache_first_for_immutable_assets(self):
         sw = (DASHBOARD / "sw.js").read_text(encoding="utf-8")
-        self.assertIn('const CACHE = "hermes-mini-v130";', sw)
+        cache = re.search(r'const CACHE = "hermes-mini-v(\d+)";', sw)
+        self.assertIsNotNone(cache, "service worker must name its cache")
+        self.assertGreaterEqual(int(cache.group(1)), 130, "the cache version must be bumped for this change")
         self.assertIn("const NETWORK_TIMEOUT_MS = 1200;", sw)
         core = sw.split("const CORE = [", 1)[1].split("];", 1)[0]
         optional = sw.split("const OPTIONAL_CORE = [", 1)[1].split("];", 1)[0]
