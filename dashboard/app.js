@@ -457,6 +457,14 @@ function clearLog({ keepDictation = false } = {}) {
   endEdit(); // a view reset ends an edit; the composer gets its draft back
   cancelJumpScroll(); // a jump never follows the view to another chat or a rebuilt history
   hideJumpButton(true);
+  if (state.turn) {
+    if (state.turn.timer) clearTimeout(state.turn.timer);
+    if (state.turn.raf) cancelAnimationFrame(state.turn.raf);
+    state.turn.timer = 0;
+    state.turn.raf = 0;
+    state.turn = null;
+  }
+  connCards.clear();
   if (typeof activity !== "undefined") activity.clearLogState();
   els.log.replaceChildren(emptyState);
 }
@@ -1204,9 +1212,22 @@ function persistView() {
 // A New chat is a local draft: no server session and no registry tag until the first message. It is shown at once,
 // keeps the greeting and the composer, and is remembered as NEW_VIEW so a reload starts another draft.
 let draftEpoch = 0;
+let unsentCreatedSid = null; // stored_session_id created by openFreshChat() before a message is actually sent
+
+function cleanupAbandonedUnsentChat(leavingId) {
+  if (!unsentCreatedSid || unsentCreatedSid !== leavingId) return;
+  const orphanId = unsentCreatedSid;
+  unsentCreatedSid = null;
+  void rpc("session.archive", { session_id: orphanId, archived: true }).catch(() => {});
+  if (orphanId === state.homeId) {
+    state.homeId = null;
+    void api("/api/plugins/hermes-mini/app-chats/home", { method: "DELETE" }).catch(() => {});
+  }
+}
 
 function openDraft(opts = {}) {
   draftEpoch += 1;
+  cleanupAbandonedUnsentChat(state.viewedId);
   // The chat being left was on screen until now, so everything in it so far was seen.
   if (state.viewedId && !state.viewedUnsent && !state.readOnly) drawerApi.markSeen(state.viewedId);
   state.viewedId = null;
@@ -1219,7 +1240,6 @@ function openDraft(opts = {}) {
   older.busy = false;
   state.viewedTitle = "";
   state.streaming = false;
-  state.turn = null;
   for (const id of [...state.cards.keys()]) removeCard(id);
   clearLog({ keepDictation: Boolean(opts.keepPick) });
   setEmptyState(true, { lower: Boolean(opts.lower) });
@@ -1258,6 +1278,7 @@ async function openFreshChat() {
   state.liveSid = created.session_id;
   state.viewedTitle = "";
   state.ready = true;
+  unsentCreatedSid = created.stored_session_id;
   await registerNewChat(created.stored_session_id);
   if (epoch !== draftEpoch || state.liveSid !== created.session_id) return false;
   persistView();
@@ -1554,6 +1575,7 @@ async function switchSession(id, item = null) {
   const leaving = state.viewedId;
   const leavingUnsent = state.viewedUnsent;
   const leavingReadOnly = state.readOnly;
+  cleanupAbandonedUnsentChat(leaving);
   const targetReadOnly = Boolean((item && item.readOnly) || drawerApi.isForeign?.(id));
   state.viewedUnsent = false;
   state.viewedId = id;
@@ -1565,7 +1587,6 @@ async function switchSession(id, item = null) {
   state.viewedTitle = "";
   state.ready = false;
   state.streaming = false;
-  state.turn = null;
   for (const cardId of [...state.cards.keys()]) removeCard(cardId);
   setEmptyState(false);
   clearLog();
@@ -1724,7 +1745,6 @@ async function resetMainChat(item) {
     state.storedId = null;
     state.liveSid = null;
     state.streaming = false;
-    state.turn = null;
     if (wasViewing) {
       endEdit(); // an edit in the old main chat belongs to its composer state
       clearComposer(); // the old main chat's draft, attachments and pastes go with it
@@ -1857,7 +1877,6 @@ async function loadHistory(messageCount = null) {
   } else {
     await activityLoad;
   }
-  state.turn = null;
   clearLog({ keepDictation: true });
   const rows = data.messages || [];
   state.historyRows = rows;
@@ -3537,6 +3556,7 @@ const AUDIO_TYPES = {
 const PLAY_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.5-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5z"/></svg>';
 const PAUSE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="5" width="4.2" height="14" rx="1.2"/><rect x="13.8" y="5" width="4.2" height="14" rx="1.2"/></svg>';
 const audioMetaCache = new Map();
+const probeAudio = typeof Audio === "function" ? (() => { try { return new Audio(); } catch { return null; } })() : null;
 let playingAudio = null; // the one card's <audio> that is playing: starting another pauses it
 
 // One downloaded copy per audio file for the life of the page: every card that names the same path (twice in one
@@ -3681,7 +3701,7 @@ function audioCard(path, name) {
       fallBack();
       return;
     }
-    if (typeof Audio !== "function" || !new Audio().canPlayType(AUDIO_TYPES[path.split(".").pop().toLowerCase()] || "")) {
+    if (!probeAudio || !probeAudio.canPlayType(AUDIO_TYPES[path.split(".").pop().toLowerCase()] || "")) {
       fallBack(); // this browser cannot decode the format (for example Opus on an older iPhone)
       return;
     }
@@ -6417,11 +6437,7 @@ async function send() {
     sysLine("Not connected yet. Try again in a moment.");
     return;
   }
-  if (!state.liveSid) {
-    if (!state.viewedUnsent) {
-      sysLine("Not connected yet. Try again in a moment.");
-      return;
-    }
+  if (state.viewedUnsent && !state.liveSid) {
     // A New chat is a draft: the first message is what creates the real chat.
     state.sending = true;
     try {
@@ -6436,6 +6452,9 @@ async function send() {
       showPersistentToast("Couldn’t start the chat.", { detail: errorText(error) });
       return;
     }
+  } else if (!state.liveSid) {
+    sysLine("Not connected yet. Try again in a moment.");
+    return;
   }
 
   // No turn is running but a card is still open (edge case): closing it first releases the tool, then the text goes
@@ -6457,6 +6476,11 @@ async function send() {
       outgoing = message;
       skillInfo = describeSkillInvocation(message) || { names: skill.names, text: skill.text };
     } catch (error) {
+      if (state.viewedUnsent && state.liveSid) {
+        state.viewedUnsent = false;
+        persistView();
+        refreshDockedDrawer();
+      }
       state.sending = false;
       updateComposer();
       sysLine(`Could not load the skill: ${errorText(error)}`);
@@ -6648,6 +6672,7 @@ function newChat() {
 const DICTATE_MAX_MS = 60_000;
 let dictationRecorder = null;
 let dictationStream = null;
+let dictationStarting = false;
 let dictationChunks = [];
 let dictationCaretStart = 0;
 let dictationCaretEnd = 0;
@@ -6891,7 +6916,7 @@ async function startDictation() {
     showPersistentToast("This browser doesn’t support dictation.");
     return;
   }
-  if (state.dictating || state.transcribing || state.resettingMain || state.composerLocked || state.readOnly) return;
+  if (dictationStarting || state.dictating || state.transcribing || state.resettingMain || state.composerLocked || state.readOnly) return;
   if (cardDictation) return; // a question card's mic is recording or transcribing
   const sid = state.liveSid;
   const reportError = (message) => {
@@ -6900,12 +6925,27 @@ async function startDictation() {
   captureDictationCaret();
   dictationDiscarded = false;
   dictationSendAfter = false;
+  dictationStarting = true;
 
   let stream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   } catch {
-    reportError("Couldn’t access the microphone. Check this site’s microphone permission and try again.");
+    dictationStarting = false;
+    if (!dictationDiscarded) reportError("Couldn’t access the microphone. Check this site’s microphone permission and try again.");
+    return;
+  }
+
+  const stillValid = dictationStarting
+    && !dictationDiscarded
+    && sid === state.liveSid
+    && !state.resettingMain
+    && !state.composerLocked
+    && !state.readOnly
+    && (!els.micBtn || els.micBtn.isConnected);
+  dictationStarting = false;
+  if (!stillValid) {
+    stream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
     return;
   }
 
@@ -7033,8 +7073,9 @@ function stopDictation(andSend = false) {
 }
 
 function cancelDictation(silent = false) {
-  if (!state.dictating && !dictationRecorder) return;
+  if (!dictationStarting && !state.dictating && !dictationRecorder) return;
   dictationDiscarded = true;
+  dictationStarting = false;
   dictationSendAfter = false;
   if (dictationTimerId) {
     clearInterval(dictationTimerId);
@@ -7151,6 +7192,10 @@ function syncCardMic(ui, mode) {
 }
 
 async function startCardDictation(ui) {
+  if (dictationStarting) {
+    showPersistentToast("Finish the other dictation first.");
+    return;
+  }
   if (cardDictation || state.dictating || state.transcribing) {
     showPersistentToast("Finish the other dictation first.");
     return;
@@ -7169,8 +7214,13 @@ async function startCardDictation(ui) {
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   } catch {
-    cardDictation = null;
+    if (cardDictation === session) cardDictation = null;
     showPersistentToast("Couldn’t access the microphone. Check this site’s microphone permission and try again.");
+    return;
+  }
+  if (cardDictation !== session || session.discarded || !input.isConnected) {
+    if (cardDictation === session) cardDictation = null;
+    stream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
     return;
   }
   session.stream = stream;
@@ -7260,9 +7310,13 @@ function stopCardMedia(session) {
 
 function stopCardDictation({ discard = false, send = false } = {}) {
   const session = cardDictation;
-  if (!session || !session.recorder || session.transcribing) return;
+  if (!session || session.transcribing) return;
   session.discarded = discard;
   session.sendAfter = send && !discard;
+  if (!session.recorder) {
+    if (discard) releaseCardDictation(session);
+    return;
+  }
   try {
     if (session.recorder.state !== "inactive") session.recorder.stop();
     else releaseCardDictation(session);
@@ -7878,12 +7932,8 @@ const toggleInbox = () => {
   void todo.close().then(() => schedules.close()).then(() => bookmarks.close()).then(() => search.close())
     .then(() => inbox.open());
 };
-els.inboxBtn.addEventListener("click", toggleInbox);
-els.inboxBtn.addEventListener("keydown", (event) => {
-  if (event.key !== "Enter" && event.key !== " ") return;
-  event.preventDefault();
-  toggleInbox();
-});
+els.inboxBtn.addEventListener("click", toggleInbox); // a native button already fires click for Enter and Space
+document.querySelector(".identity .name")?.addEventListener("click", toggleInbox);
 // The Scheduled row in the chats panel opens Scheduled, and a second tap closes it. On a phone the panel is an
 // overlay, so it steps aside first; a docked panel stays.
 document.getElementById("schedBtn").addEventListener("click", () => {
