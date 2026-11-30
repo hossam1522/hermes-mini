@@ -2229,6 +2229,7 @@ MAX_ACTIVITY_URL_CHARS = 500
 MAX_ACTIVITY_BODY_BYTES = 48 * 1024
 _ACTIVITY_LOCK = threading.Lock()
 _VALID_ACTIVITY_STATUSES = {"running", "done", "stopped"}
+_VALID_STOP_REASONS = {"user", "interrupted", "error"}
 _ACTIVITY_IMAGE_EXT_RE = re.compile(r"\.(?:png|jpe?g|webp|gif|bmp|avif|svg|ico|tiff?)(?:$|[?#])", re.IGNORECASE)
 _ACTIVITY_URL_IGNORED_TOOLS = {
     "web_search",
@@ -2689,6 +2690,10 @@ def _normalize_activity_tree(raw: Any, fallback_id: str = "") -> dict[str, Any] 
     ended_at = float(ended) if isinstance(ended, (int, float)) and not isinstance(ended, bool) else 0.0
     before_match = raw.get("anchor_before_match")
     after_match = raw.get("anchor_after_match")
+    raw_stop_reason = raw.get("stop_reason")
+    stop_reason = raw_stop_reason.strip().lower() if isinstance(raw_stop_reason, str) else None
+    if stop_reason not in _VALID_STOP_REASONS:
+        stop_reason = None
     return {
         "id": tree_id,
         "turn_id": clean_turn_id,
@@ -2697,6 +2702,7 @@ def _normalize_activity_tree(raw: Any, fallback_id: str = "") -> dict[str, Any] 
         "step_images": step_images if any(step_images) else [],
         "step_urls": step_urls if any(step_urls) else [],
         "status": status,
+        "stop_reason": stop_reason,
         "started_at": started_at,
         "ended_at": ended_at,
         "anchor_before_id": _clean_anchor_id(raw.get("anchor_before_id")),
@@ -3099,16 +3105,20 @@ def _reconcile_running_trees(sid: str, trees: list[dict[str, Any]], conn: sqlite
         if reply_idx is not None:
             reply_row = rows[reply_idx]
             tree["status"] = "done"
+            tree["stop_reason"] = None
             tree["ended_at"] = float(reply_row["timestamp"] or started or 0.0)
             tree["anchor_before_id"] = int(reply_row["id"])
             tree["anchor_before_match"] = _norm_activity_match(_row_text(reply_row))
         elif failed_idx is not None:
             tree["status"] = "done"
+            tree["stop_reason"] = "error"
             tree["ended_at"] = float(rows[failed_idx]["timestamp"] or started or 0.0)
             tree["anchor_before_id"] = None
             tree["anchor_before_match"] = ""
         else:
             tree["status"] = "stopped"
+            if tree.get("stop_reason") not in _VALID_STOP_REASONS:
+                tree["stop_reason"] = "interrupted"
             last_ts = started
             if boundary_idx > scan_start:
                 last_ts = float(rows[boundary_idx - 1]["timestamp"] or started or 0.0)
@@ -3207,6 +3217,8 @@ async def put_activity_tree(session_id: str, tree_id: str, request: Request):
                         for field in ("anchor_before_id", "anchor_before_match", "anchor_after_id", "anchor_after_match"):
                             if not record.get(field) and existing.get(field):
                                 record[field] = existing[field]
+                        if not record.get("stop_reason") and existing.get("stop_reason"):
+                            record["stop_reason"] = existing["stop_reason"]
                         if float(record.get("ended_at") or 0.0) <= 0.0 < float(existing.get("ended_at") or 0.0):
                             record["ended_at"] = existing["ended_at"]
                     trees[idx] = record

@@ -1308,13 +1308,15 @@ async function attachThread() {
 // running turn's dots would never stop. Resuming the stored chat gives it a fresh live session. A failure here goes
 // through the ordinary reconnect path.
 let reattachRun = null;
-function reattachChat() {
+function reattachChat({ preserveLive = false } = {}) {
   if (reattachRun) return reattachRun;
   reattachRun = (async () => {
-    state.liveSid = null;
-    state.ready = false;
-    if (state.streaming) finishTurn();
-    updateComposer();
+    if (!preserveLive) {
+      state.liveSid = null;
+      state.ready = false;
+      if (state.streaming) finishTurn();
+      updateComposer();
+    }
     try {
       await attachThread();
     } catch (error) {
@@ -1442,8 +1444,8 @@ function seedInflight(inflight) {
     if (!text.startsWith(covered)) return;
     text = text.slice(covered.length);
   }
-  // Chunks after this pick up their place from the first one that arrives (streamChunk adopts its turn).
-  state.stream = { turnId: null, segment: 0, applied: 0 };
+  // Chunks after this pick up their place from the first one that arrives (streamChunk adopts its offset).
+  state.stream = { turnId: inflight.turn_id || null, segment: 0, applied: 0, seeded: true };
   if (!text.trim()) return;
   const turn = ensureTurn();
   turn.text = text.replace(/^\s+/, "");
@@ -1458,12 +1460,13 @@ function seedInflight(inflight) {
 function streamChunk(stream, payload) {
   const text = payload.text;
   if (!stream || typeof payload.offset !== "number" || typeof payload.segment !== "number") return { text, seal: false };
-  if (payload.turn_id && stream.turnId !== payload.turn_id) {
+  if (payload.turn_id && (stream.turnId !== payload.turn_id || stream.seeded)) {
     // The first stamped chunk after a reattach (or of a turn whose message.start never came): everything before its
     // offset is already on screen.
     stream.turnId = payload.turn_id;
     stream.segment = payload.segment;
     stream.applied = payload.offset;
+    if (stream.seeded) delete stream.seeded;
   }
   if (payload.segment < stream.segment) return { text: "", seal: false };
   let seal = false;
@@ -4910,6 +4913,13 @@ function onEvent(event) {
     case "message.start": {
       // The same turn's start sent again (a re-sent frame): the turn on screen is that turn, keep it.
       if (payload.turn_id && state.streaming && state.stream && state.stream.turnId === payload.turn_id) break;
+      // A restored running turn (seeded without turn_id, or holding a restored activity tree): adopt turn_id
+      // instead of calling activity.startTurn() and abandoning the restored tree.
+      if (payload.turn_id && state.streaming && ((state.stream && !state.stream.turnId) || activity.hasActiveTree())) {
+        if (state.stream) state.stream.turnId = payload.turn_id;
+        else state.stream = { turnId: payload.turn_id, segment: 0, applied: 0 };
+        break;
+      }
       state.stream = { turnId: payload.turn_id || null, segment: 0, applied: 0 };
       // A turn this device did not submit: the message came from another device (phone, computer, terminal). Hermes
       // sends no event with its text, so fetch it from the saved chat and show it.
@@ -5010,8 +5020,10 @@ function onEvent(event) {
           activity.finalizeActiveForBubble({ rowEl: state.turn.row });
         }
       } else if (activity.hasActiveTree()) {
-        if (state.stoppedByUser || payload.status === "aborted" || payload.status === "cancelled") {
-          activity.markStopped({ afterEl: lastLogBubbleRow(), showNote: !text || Boolean(repeat) });
+        if (state.stoppedByUser) {
+          activity.markStopped({ afterEl: lastLogBubbleRow(), showNote: !text || Boolean(repeat), stopReason: "user" });
+        } else if (payload.status === "aborted" || payload.status === "cancelled") {
+          activity.markStopped({ afterEl: lastLogBubbleRow(), showNote: true, stopReason: "interrupted" });
         } else {
           activity.finalizeActiveForBubble({ rowEl: null, expectReply: false });
         }
@@ -5076,7 +5088,7 @@ function onEvent(event) {
     }
     case "error": {
       if (activity.hasActiveTree()) {
-        if (state.stoppedByUser) activity.markStopped({ afterEl: lastLogBubbleRow(), showNote: true });
+        if (state.stoppedByUser) activity.markStopped({ afterEl: lastLogBubbleRow(), showNote: true, stopReason: "user" });
         else activity.finalizeActiveForBubble({ rowEl: null, expectReply: false });
       }
       sysLine(failureText(payload.message || "Something went wrong."));
@@ -5181,7 +5193,13 @@ function onEvent(event) {
       break;
     }
     case "session.replay_gap": {
-      if (state.ready) void loadHistory().catch(() => undefined);
+      if (state.readOnly) {
+        if (state.ready) void loadHistory().catch(() => undefined);
+      } else if ((state.streaming || state.ready) && !state.viewedUnsent) {
+        void reattachChat({ preserveLive: true });
+      } else if (state.ready) {
+        void loadHistory().catch(() => undefined);
+      }
       break;
     }
     default:
@@ -6483,6 +6501,7 @@ async function send() {
     state.localStartAt = Date.now(); // the message.start that follows is ours, not another device's
     await rpc("prompt.submit", { session_id: state.liveSid, text: full });
     const chatId = state.viewedId;
+    if (unsentCreatedSid === chatId) unsentCreatedSid = null;
     if (state.viewedUnsent) {
       // The first message saves the chat on the server, so from now on its real id is remembered for a reload.
       state.viewedUnsent = false;
@@ -6504,11 +6523,19 @@ async function send() {
     finishTurn();
     // The text is back in the box, so the bubble would only look sent when it was not (and vanish on a reload).
     userRow?.remove();
-    // A first send that failed leaves a chat that never became real: back to the empty state.
-    if (state.viewedUnsent) setEmptyState(true);
+    if (state.viewedUnsent) {
+      setEmptyState(true);
+      if (!lost && state.liveSid) {
+        // The session was already created and registered: promote viewedUnsent=false so retry reuses liveSid.
+        state.viewedUnsent = false;
+        persistView();
+        refreshDockedDrawer();
+      }
+    }
     if (lost) void reattachChat();
   } finally {
     state.sending = false;
+    updateComposer();
   }
 }
 
