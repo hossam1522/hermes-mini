@@ -6,6 +6,27 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Collapsible **Other chats (read-only)** section at the bottom of the chats panel (PR #1, with follow-up single-row layout and compact platform/age pills like `Discord (23d)`): lists chats from other Hermes surfaces (Telegram, Discord, CLI, Slack, WhatsApp, Signal, Matrix, Email, Desktop, App) 20 per page with **Show more**, opens them strictly read-only over REST without touching `/seen`, Inbox, or the app-chat registry, and hides automatically when none exist.
+
+### Changed
+
+- Activity tracker & live reveal polish:
+  - Keeps one single activity tracker per turn by folding mid-turn interim tool-step updates into the active tracker (both live and in history) and skipping mid-turn tool-call rows during disconnect reconciliation so leaving and returning mid-turn resumes the same branch.
+  - Starts live activity trackers collapsed to a rolling 3-line preview that glides smoothly upward as new steps arrive, hides the expand arrow until more than 3 lines exist, uses more granular action-driven narration (no clock-based filler), and scopes narrator request context per session.
+  - Overlapping word-by-word soft fade-in across opening messages, live replies, buffered final replies (starting at 24ms/word and doubling speed every 5 seconds, keeping the start of long replies pinned below the header), **Thinking…**, activity headers, and new activity lines.
+  - Waiting dots always display **Thinking…** during quiet gaps and hide as soon as text starts streaming.
+  - Updated the built-in turn-opening prompt hook so replies respond naturally instead of opening with "Acknowledged."
+- Model sheet header places the active provider and model on their own second row beneath **Model**, and displays the current reasoning level directly beside the five-bar reasoning meter.
+- Skills mentioned mid-sentence render as inline bolt pills right at that word (ignoring URLs and file paths), and inserting any skill or scheduled-task pill always leaves a clean space before the caret.
+- Bookmarking a reply animates lifting the bookmark into the top-right Tools icon with a filled bookmarked state on a named stacking layer.
+- User message bubbles use a plain solid fill instead of a gradient.
+
+### Fixed
+
+- First-run `ensureHome()` no longer overwrites an explicitly selected chat from the drawer (including read-only foreign chats) with an empty draft.
+
 ## [0.4.0] — 2026-11-27
 
 ### Added

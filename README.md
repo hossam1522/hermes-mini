@@ -201,8 +201,10 @@ there is no reply to show.
 ## What's in it
 
 - **Chats**: multiple conversations, a main chat, new chat, rename, pin (with a shared manual
-  order), delete, reset of the main chat, and a read-only view of a chat that belongs to another
-  source. Any chat's `⋮` menu, including the main chat's, offers **Mark unread** / **Mark read**.
+  order), delete, reset of the main chat, and a collapsible **Other chats (read-only)** section at
+  the bottom of the chats panel listing conversations from other Hermes surfaces (Telegram, Discord,
+  CLI, Slack, etc.) on compact single-line rows with platform and age pills (hidden automatically when
+  there are none). Any chat's `⋮` menu, including the main chat's, offers **Mark unread** / **Mark read**.
   Sending the first message in a New chat promotes it to the main chat when no saved main chat exists yet.
 - **Inbox**: every agent message across the app's chats, newest first, with unread tracking. It opens
   from the agent's picture or name, with the unread count on the picture; on a phone it opens as a
@@ -234,9 +236,10 @@ there is no reply to show.
   inline pill, which reaches the agent as `[Schedule: <name> · job <id>]`.
 - **Skills and schedules with "/"**: typing `/` at the start of a word in the message box lists the agent's skills
   (bolt icon) and schedules (clock icon) above it; typing on narrows the list. A pick goes into the message as the same
-  inline pill. A message with skills is sent through Hermes's own skill command (`command.dispatch`), so each skill's
-  instructions load with your words, up to five at once; the chat shows the skill pills and your words, never the
-  expanded skill text. Skills go with a new message, not a steer: while a reply runs, a draft with a skill pill
+  inline pill with a trailing space ready for typing. A message with skills is sent through Hermes's own skill command
+  (`command.dispatch`), so each skill's instructions load with your words, up to five at once; skills placed
+  mid-sentence render inline right at that word (leading skills sit at the front), never showing the expanded skill
+  text. Skills go with a new message, not a steer: while a reply runs, a draft with a skill pill
   shows Stop instead of Send.
 - **Tools tray**: the hammer-and-screwdriver button folds the Edit profile, Computer, Bookmarks and To-do buttons away under
   it and brings them back; folded is the default, remembered per device. On a computer, while
@@ -245,9 +248,10 @@ there is no reply to show.
   the top row, and places a transparent control bar underneath inside the card. Aligned at the bottom right sits
   the model picker showing the chat's model and reasoning level. Friendly names are used throughout — the
   button, sheet, and picker read "DeepSeek v4.1 Flash" instead of the raw model id.
-  The sheet header shows the active provider name along with the model and reasoning level. It lists providers
-  Hermes recognizes as explicitly configured and their models (search, prices where Hermes has them), with a
-  five-bar reasoning level meter and fast mode where the model supports it; a pick switches the current chat
+  The sheet header places the active provider and model on their own row beneath **Model**, while the current
+  reasoning level sits directly beside the five-bar reasoning meter and updates live as you tap or drag. It lists
+  providers Hermes recognizes as explicitly configured and their models (search, prices where Hermes has them), along
+  with fast mode where the model supports it; a pick switches the current chat
   and updates the default for future new chats without changing other existing chats, and new chats show the
   default reasoning level immediately before sending. Model, provider, dictation, and drawer errors appear as
   compact toasts with **Details** and stay until dismissed with **×**.
@@ -261,9 +265,12 @@ there is no reply to show.
   descriptions. It asks for confirmation before switching to **Off** (explicit deny rules in Hermes
   still apply), shows a red *"Approvals off"* toast (or green when enabled), and writes Hermes's profile config
   (`approvals.mode`) through Hermes's gateway (`config.set`).
-- **Live streaming**: replies appear as they arrive, with collapsible per-subject activity trees above each
-  reply showing live thinking dots beside the active header, shimmer-highlighted active steps, inline thumbnails
-  for checked or generated pictures, clickable links for web pages opened during each step, and automatic recovery
+- **Live streaming**: replies fade in smoothly word by word (keeping the start of long replies pinned right below
+  the agent's name pill instead of jumping to the bottom), with a single collapsible activity tracker per turn that
+  starts in a compact 3-line rolling preview (gliding upward as new steps arrive and showing the expand arrow once
+  more than 3 steps exist), live thinking dots beside the active header, shimmer-highlighted active steps, inline
+  thumbnails for checked or generated pictures, clickable links for web pages opened during each step, and automatic
+  recovery
   across reloads and disconnects. Narration uses Hermes' auxiliary model slots and stays silent if that is not
   configured.
 - **Steering**: send while a reply is running to steer the current turn.
